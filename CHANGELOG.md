@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-05-28
+
+### Added
+- **Drum editor marquee select** — dragging over empty grid space now
+  draws a rubber-band selection box and selects every drum hit inside
+  it, matching the guitar/keys editor. A stationary click on empty space
+  still adds a hit; shift-drag unions onto the current selection.
+
 ### Fixed
 - **PSARC save** now writes edits to the arrangement you actually
   selected. `_load_psarc` built its `xml_files` list (indexed on save by

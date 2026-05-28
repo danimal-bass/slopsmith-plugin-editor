@@ -848,7 +848,10 @@ function drawCursor(w, h) {
 }
 
 function drawSelectionRect() {
-    if (!S.drag || S.drag.type !== 'select') return;
+    if (!S.drag || (S.drag.type !== 'select' && S.drag.type !== 'drum-select')) return;
+    // The drum marquee only materialises once the pointer has actually
+    // moved — a stationary press is a click-to-add-hit, not a select.
+    if (S.drag.type === 'drum-select' && !S.drag.moved) return;
     const x1 = Math.min(S.drag.startX, S.drag.curX);
     const y1 = Math.min(S.drag.startY, S.drag.curY);
     const x2 = Math.max(S.drag.startX, S.drag.curX);
@@ -1484,6 +1487,21 @@ function _onMouseMoveBody(e, x, y, L) {
         return;
     }
 
+    // Drum-edit marquee: track the rubber-band rect; flip `moved` once the
+    // pointer has left the click threshold so mouseup knows it's a box
+    // select rather than an add-hit click.
+    if (S.drag.type === 'drum-select') {
+        S.drag.curX = x;
+        S.drag.curY = y;
+        // Euclidean threshold so a diagonal drag (e.g. dx=dy=2.5, ~3.5px)
+        // counts as a marquee, not a click — a per-axis check would miss it.
+        const ddx = x - S.drag.startX;
+        const ddy = y - S.drag.startY;
+        if (ddx * ddx + ddy * ddy > 9) S.drag.moved = true;
+        draw();
+        return;
+    }
+
     // Tempo-map drag: re-space the two measures around the dragged pole.
     if (S.drag.type === 'tempo-sync') {
         _tempoMapOnDragMove(x);
@@ -1552,6 +1570,11 @@ function onMouseUp(e) {
     // PR (would need a DrumMoveCmd that captures origTimes/origPieces).
     if (S.drag.type === 'drum-move') {
         _drumEditorOnDragEnd();
+        return;
+    }
+
+    if (S.drag.type === 'drum-select') {
+        _drumEditorOnSelectEnd();
         return;
     }
 
@@ -5869,12 +5892,15 @@ function _drumEditorDraw(w, h) {
         ctx.stroke();
     }
 
+    // ── Marquee rubber-band selection rect ────────────────────────────
+    drawSelectionRect();
+
     // ── HUD ───────────────────────────────────────────────────────────
     ctx.fillStyle = '#94a3b8';
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    const hud = `Drum editor — ${hits.length} hits, ${S.drumSel.size} selected. Click empty: add. Click hit: select. Del: remove. G/F/K: ghost/flam/choke.`;
+    const hud = `Drum editor — ${hits.length} hits, ${S.drumSel.size} selected. Click empty: add. Drag empty: select box. Click hit: select. Del: remove. G/F/K: ghost/flam/choke.`;
     ctx.fillText(hud, LABEL_W + 6, WAVEFORM_H + _drumPieceCount() * DRUM_LANE_H + 6);
 }
 
@@ -6814,12 +6840,23 @@ function _drumEditorOnMouseDown(e, x, y) {
         draw();
         return;
     }
-    // Clicked empty grid spot — add a hit. Shift-click in empty space
-    // doesn't extend selection (there's nothing to select).
-    if (_drumEditorAddHit(x, y)) {
-        S.drumSel.clear();
-        draw();
-    }
+    // Clicked empty grid spot. Defer the add-vs-marquee decision to
+    // mouseup: a stationary press adds a hit (the long-standing behaviour),
+    // a press-and-drag draws a rubber-band selection box (parity with the
+    // guitar/keys editor). The selection is NOT cleared here — clearing is
+    // deferred to mouseup so a press that neither moves nor lands a valid
+    // hit leaves the existing selection intact (no-op), and a non-shift
+    // marquee replaces it while shift unions onto it.
+    S.drag = {
+        type: 'drum-select',
+        startX: x, startY: y,
+        curX: x, curY: y,
+        // Where to drop a hit if this turns out to be a click, not a drag.
+        addX: x, addY: y,
+        shift: e.shiftKey,
+        moved: false,
+    };
+    draw();
 }
 
 // Apply an in-progress drum-move drag — called from _onMouseMoveBody
@@ -6898,6 +6935,52 @@ function _drumEditorOnDragEnd() {
                 delete hits[i][sentinel];
             }
         }
+    }
+    S.drag = null;
+    draw();
+}
+
+// Finalise a drum marquee drag. The selection is cleared lazily here (not
+// on mousedown), so a press that does nothing leaves it intact:
+//   - real drag (moved): non-shift replaces the selection, shift unions
+//     onto it; either way every hit whose centre falls inside the
+//     rubber-band rect is added.
+//   - stationary press (no move): a plain click → add a hit at the press
+//     point (clearing the selection only if the hit landed), matching the
+//     pre-marquee behaviour.
+// Called from onMouseUp when S.drag.type === 'drum-select'.
+function _drumEditorOnSelectEnd() {
+    if (!S.drag || S.drag.type !== 'drum-select' || !S.drumTab) {
+        S.drag = null;
+        draw();
+        return;
+    }
+    if (!S.drag.moved) {
+        // Plain click on empty grid → add a hit. Only clear the selection
+        // if the hit actually landed (a press on a dead spot — e.g. the
+        // bottom grid border where _drumPieceAtY returns null — is a no-op
+        // and must not wipe the current selection).
+        const added = _drumEditorAddHit(S.drag.addX, S.drag.addY);
+        S.drag = null;
+        if (added) S.drumSel.clear();
+        draw();
+        return;
+    }
+    // Marquee. Non-shift replaces the selection; shift unions onto it.
+    if (!S.drag.shift) S.drumSel.clear();
+    // Select hits whose drawn centre lies inside the rect.
+    const x1 = Math.min(S.drag.startX, S.drag.curX);
+    const y1 = Math.min(S.drag.startY, S.drag.curY);
+    const x2 = Math.max(S.drag.startX, S.drag.curX);
+    const y2 = Math.max(S.drag.startY, S.drag.curY);
+    const hits = Array.isArray(S.drumTab.hits) ? S.drumTab.hits : [];
+    for (let i = 0; i < hits.length; i++) {
+        const h = hits[i];
+        const laneIdx = DRUM_PIECE_ORDER.indexOf(h.p);
+        if (laneIdx < 0) continue;  // unknown piece → not on the grid
+        const hx = timeToX(h.t);
+        const hy = _drumLaneIdxToY(laneIdx) + DRUM_LANE_H / 2;
+        if (hx >= x1 && hx <= x2 && hy >= y1 && hy <= y2) S.drumSel.add(i);
     }
     S.drag = null;
     draw();
