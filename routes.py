@@ -43,6 +43,160 @@ _FIELD_ABSENT = object()
 
 _sessions = None
 
+# Authorable note technique fields, in a fixed order. The Note dataclass
+# attribute name and the wire/JSON key are identical, so this single tuple
+# drives both `_tech_dict` (the save/wire surface) and the arrangement
+# content signature (`_align_xml_files_to_arrangements`) — keeping the two
+# in lockstep so a newly-added technique can't silently drop out of either.
+_NOTE_TECH_FIELDS = (
+    "bend", "slide_to", "slide_unpitch_to", "hammer_on", "pull_off",
+    "harmonic", "harmonic_pinch", "palm_mute", "mute", "vibrato",
+    "tremolo", "accent", "tap", "link_next", "fret_hand_mute",
+    "pluck", "slap", "right_hand", "pick_direction", "ignore",
+)
+
+
+def _arrangement_xml_candidates(tmp_dir):
+    """Return the source XMLs that represent playable arrangements.
+
+    Same membership filter `lib.song.load_song` applies: a `<song>` root
+    whose `<arrangement>` is not vocals / showlights. Returned in raw rglob
+    (filesystem) order — callers that need dropdown order must pair via
+    `_align_xml_files_to_arrangements`.
+    """
+    candidates = []
+    for xf in Path(tmp_dir).rglob("*.xml"):
+        try:
+            root = ET.parse(xf).getroot()
+        except Exception:
+            continue
+        if root.tag != "song":
+            continue
+        el = root.find("arrangement")
+        if el is None or not el.text:
+            continue
+        if el.text.lower().strip() in ("vocals", "showlights", "jvocals"):
+            continue
+        candidates.append(str(xf))
+    return candidates
+
+
+def _note_chord_signature(notes, chords):
+    """Order-independent content fingerprint for one arrangement.
+
+    `notes` and `chords` are iterables of hashable per-element tuples (see
+    `_obj_*_sig` / `_dict_*_sig` in `_align_xml_files_to_arrangements`).
+    Two arrangements built from the same content produce the same signature
+    regardless of XML element order or list ordering, so it can pair
+    `result["arrangements"][i]` (built by `_song_to_dict`) back to the XML
+    `lib.song.parse_arrangement` read it from. The element tuples carry note
+    position + sustain + every authorable technique and full chord voicing,
+    so two arrangements only collide when they are genuinely identical in
+    chart content. Sorted by `repr` so mixed technique value types
+    (None / bool / int / str) never raise on comparison.
+    """
+    notes = tuple(sorted(notes, key=repr))
+    chords = tuple(sorted(chords, key=repr))
+    return (len(notes), len(chords), notes, chords)
+
+
+def _align_xml_files_to_arrangements(tmp_dir, result):
+    """Order arrangement XMLs to match `result["arrangements"]`.
+
+    The editor's `arrangement_index` indexes the dropdown, which mirrors
+    `result["arrangements"]` (== `song.arrangements`, priority-sorted by
+    `load_song`). The save path then writes `xml_files[arrangement_index]`,
+    so `xml_files` MUST be in that same order — a raw rglob walk is in
+    filesystem order and silently misroutes saves (issue #425).
+
+    Pairs each arrangement to its source XML by note/chord content signature
+    (naming-agnostic, so it doesn't duplicate load_song's display-name
+    heuristics). Bails out to raw rglob order whenever the pairing can't be
+    made unambiguously 1:1 — a parse failure, a count mismatch, OR any two
+    candidates sharing a signature (e.g. content-identical empty
+    arrangements). In those cases there's no content-based way to tell the
+    arrangements apart, so guessing could misroute a save; filesystem order
+    is no worse than the pre-fix behaviour. A clean pairing (the normal
+    multi-arrangement case) is exact.
+    """
+    from lib.song import parse_arrangement
+
+    candidates = _arrangement_xml_candidates(tmp_dir)
+    arrangements = result.get("arrangements", []) or []
+
+    # --- per-element fingerprints, one pair of builders per source shape ---
+    # Objects (lib.song.parse_arrangement) and dicts (_song_to_dict output)
+    # must yield IDENTICAL tuples for the same note/chord, so both fold in
+    # position, sustain and every `_NOTE_TECH_FIELDS` technique; chords also
+    # carry chord_id, high_density and full voicing (each constituent note
+    # fingerprinted minus its time, which equals the chord time).
+    def _obj_note_sig(n):
+        return (
+            round(n.time, 3), n.string, n.fret, round(n.sustain or 0.0, 3),
+            tuple(getattr(n, f) for f in _NOTE_TECH_FIELDS),
+        )
+
+    def _obj_chord_sig(c):
+        return (
+            round(c.time, 3), c.chord_id, getattr(c, "high_density", None),
+            tuple(sorted((_obj_note_sig(cn)[1:] for cn in (c.notes or [])),
+                         key=repr)),
+        )
+
+    def _dict_note_sig(n):
+        tech = n.get("techniques") or {}
+        return (
+            round(float(n.get("time", 0)), 3), n.get("string"), n.get("fret"),
+            round(float(n.get("sustain", 0) or 0.0), 3),
+            tuple(tech.get(f) for f in _NOTE_TECH_FIELDS),
+        )
+
+    def _dict_chord_sig(c):
+        return (
+            round(float(c.get("time", 0)), 3), c.get("chord_id"),
+            c.get("high_density"),
+            tuple(sorted((_dict_note_sig(cn)[1:] for cn in (c.get("notes") or [])),
+                         key=repr)),
+        )
+
+    def _parsed_sig(arr):
+        return _note_chord_signature(
+            (_obj_note_sig(n) for n in (arr.notes or [])),
+            (_obj_chord_sig(c) for c in (arr.chords or [])),
+        )
+
+    def _dict_sig(arr):
+        return _note_chord_signature(
+            (_dict_note_sig(n) for n in (arr.get("notes") or [])),
+            (_dict_chord_sig(c) for c in (arr.get("chords") or [])),
+        )
+
+    sig_to_xml = {}
+    for xf in candidates:
+        try:
+            arr = parse_arrangement(xf)
+        except Exception:
+            return candidates  # can't fingerprint every XML — don't guess
+        sig = _parsed_sig(arr)
+        if sig in sig_to_xml:
+            return candidates  # duplicate signature — pairing is ambiguous
+        sig_to_xml[sig] = xf
+
+    if len(sig_to_xml) != len(arrangements):
+        return candidates  # count mismatch — fall back to filesystem order
+
+    # Pop as we go so the mapping is a strict bijection: if two arrangements
+    # resolved to the same XML (a result-side duplicate signature), the
+    # second lookup misses and we bail rather than bind one XML twice.
+    remaining = dict(sig_to_xml)
+    aligned = []
+    for arr in arrangements:
+        sig = _dict_sig(arr)
+        if sig not in remaining:
+            return candidates  # unmatched / already-claimed — bail out
+        aligned.append(remaining.pop(sig))
+    return aligned
+
 
 def _mix_stems_for_editor(stem_paths: list, dest) -> bool:
     """Mix multiple per-instrument stems into one Ogg file for editor
@@ -1160,22 +1314,20 @@ def setup(app, context):
                 except Exception as e:
                     print(f"[Editor] Audio conversion failed: {e}")
 
-            # Find the arrangement XML files for later save
-            xml_files = []
-            for xf in Path(tmp_dir).rglob("*.xml"):
-                try:
-                    root = ET.parse(xf).getroot()
-                    if root.tag == "song":
-                        el = root.find("arrangement")
-                        if el is not None and el.text:
-                            low = el.text.lower().strip()
-                            if low not in ("vocals", "showlights", "jvocals"):
-                                xml_files.append(str(xf))
-                except Exception:
-                    continue
-
             result = _song_to_dict(song, audio_url)
             result["format"] = "psarc"
+
+            # Find the arrangement XML files for later save, ALIGNED to the
+            # order of result["arrangements"] (== song.arrangements, the order
+            # the editor dropdown shows). load_song() priority-sorts its
+            # arrangements (Lead > Combo > Rhythm > Bass) while a raw rglob walk
+            # returns filesystem order, so indexing xml_files positionally by
+            # the dropdown's arrangement_index wrote edits into the WRONG
+            # arrangement on save — or raised "Invalid arrangement index" when
+            # the two lists diverged in count (issue #425). Pair each loaded
+            # arrangement back to its source XML by note/chord content instead
+            # of trusting list order.
+            xml_files = _align_xml_files_to_arrangements(tmp_dir, result)
             return result, tmp_dir, audio_file, xml_files, None
 
         def _load_sloppak():
@@ -4028,29 +4180,10 @@ def setup(app, context):
 
         def _tech_dict(n):
             # Mirror the Note dataclass surface — every authorable technique
-            # round-trips so the editor can render and re-emit them.
-            return {
-                "bend": n.bend,
-                "slide_to": n.slide_to,
-                "slide_unpitch_to": n.slide_unpitch_to,
-                "hammer_on": n.hammer_on,
-                "pull_off": n.pull_off,
-                "harmonic": n.harmonic,
-                "harmonic_pinch": n.harmonic_pinch,
-                "palm_mute": n.palm_mute,
-                "mute": n.mute,
-                "vibrato": n.vibrato,
-                "tremolo": n.tremolo,
-                "accent": n.accent,
-                "tap": n.tap,
-                "link_next": n.link_next,
-                "fret_hand_mute": n.fret_hand_mute,
-                "pluck": n.pluck,
-                "slap": n.slap,
-                "right_hand": n.right_hand,
-                "pick_direction": n.pick_direction,
-                "ignore": n.ignore,
-            }
+            # round-trips so the editor can render and re-emit them. Field
+            # set lives in `_NOTE_TECH_FIELDS` so the content signature
+            # stays in sync (attr name == wire key for each).
+            return {f: getattr(n, f) for f in _NOTE_TECH_FIELDS}
 
         for arr in song.arrangements:
             arr_data = {

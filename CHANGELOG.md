@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **PSARC save** now writes edits to the arrangement you actually
+  selected. `_load_psarc` built its `xml_files` list (indexed on save by
+  the dropdown's `arrangement_index`) from a raw `rglob` walk in
+  filesystem order, but `lib.song.load_song` priority-sorts the
+  arrangements it returns (Lead > Combo > Rhythm > Bass) — and that
+  sorted list is what the dropdown shows. The two orders diverge on any
+  multi-arrangement PSARC, so saving while "Rhythm" was selected could
+  rewrite the Lead/Bass XML instead (edits silently vanished on
+  reload), and a count mismatch raised `Save error: Invalid arrangement
+  index` (issue #425). `xml_files` is now aligned to the arrangement
+  order by pairing each loaded arrangement back to its source XML via a
+  note/chord content signature, with a safe fall-back to filesystem
+  order when the pairing is ambiguous (e.g. content-identical empty
+  arrangements). This also fixes remove-arrangement and "+ Keys" append,
+  which index the same list.
 - **Sloppak save** now repopulates each phrase's per-difficulty
   `levels[].notes/chords/anchors` from the editor's flat lists.
   Previously `_save_sloppak` round-tripped phrases verbatim from the
