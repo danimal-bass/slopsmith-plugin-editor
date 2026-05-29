@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Add / rename section, and edit fret/bend/slide/anchor now work in
+  the desktop app.** These actions used `window.prompt()`, which Electron
+  does not implement — on the desktop app it returns `null` and logs a
+  warning, so the actions silently no-opped while their no-prompt
+  siblings (e.g. Delete Section) still worked. This made it look like
+  "only delete works" on Windows/desktop (issue slopsmith/slopsmith#480).
+  Replaced every `prompt()` call with a small in-app text-prompt modal
+  (`_editorPromptText`, built on the existing `_installModalKeyboard`
+  helper) that resolves to the entered string on OK/Enter or `null` on
+  Cancel/Escape — same semantics as `prompt()`, so each call site's
+  parsing/validation is unchanged. Works identically in the browser and
+  Electron builds.
+
 ## [1.4.3] - 2026-05-28
 
 ### Added

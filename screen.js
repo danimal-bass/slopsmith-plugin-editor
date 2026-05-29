@@ -1754,17 +1754,21 @@ function showSectionMenu(cx, cy, time) {
     }
     menu.innerHTML = html;
     menu.querySelectorAll('[data-action]').forEach(btn => {
-        btn.onclick = () => {
+        btn.onclick = async () => {
             hideContextMenu();
             if (btn.dataset.action === 'add') {
-                const name = prompt('Section name:', 'verse');
+                const name = await _editorPromptText({
+                    title: 'Add Section', label: 'Section name', value: 'verse',
+                });
                 if (!name) return;
                 const num = S.sections.filter(s => s.name === name).length + 1;
                 S.sections.push({ name, number: num, start_time: snapTime(time) });
                 S.sections.sort((a, b) => a.start_time - b.start_time);
                 draw();
             } else if (btn.dataset.action === 'rename' && nearSection) {
-                const name = prompt('New name:', nearSection.name);
+                const name = await _editorPromptText({
+                    title: 'Rename Section', label: 'New name', value: nearSection.name,
+                });
                 if (name) { nearSection.name = name; draw(); }
             } else if (btn.dataset.action === 'delete' && nearSection) {
                 const i = S.sections.indexOf(nearSection);
@@ -2056,10 +2060,12 @@ function hideContextMenu() {
     document.getElementById('editor-context-menu').classList.add('hidden');
 }
 
-function promptFret(idx) {
+async function promptFret(idx) {
     hideContextMenu();
     const current = notes()[idx].fret;
-    const val = prompt('Fret number (0-24):', current);
+    const val = await _editorPromptText({
+        title: 'Edit Fret', label: 'Fret number (0–24)', value: String(current),
+    });
     if (val === null) return;
     // Strict-integer parse so `12abc` / `0x10` fall back to 0 instead
     // of silently truncating to a surprising value. `_parseFretInput`
@@ -2071,12 +2077,16 @@ function promptFret(idx) {
     _renderInspector();
 }
 
-function promptBend(idx) {
+async function promptBend(idx) {
     hideContextMenu();
     const n = notes()[idx];
     const techs = n.techniques || {};
     const current = techs.bend || 0;
-    const val = prompt('Bend amount in semitones (0 = none, 1 = full, 0.5 = half):', current);
+    const val = await _editorPromptText({
+        title: 'Bend',
+        label: 'Bend amount in semitones (0 = none, 1 = full, 0.5 = half)',
+        value: String(current),
+    });
     if (val === null) return;
     // Strict-numeric parse — `Number('1abc')` is NaN, while
     // `parseFloat('1abc')` would partial-parse to `1`. Matches the
@@ -2106,12 +2116,15 @@ function _parseFretInput(val) {
     return Number.isFinite(n) ? n : -1;
 }
 
-function promptSlide(idx) {
+async function promptSlide(idx) {
     hideContextMenu();
     const n = notes()[idx];
     const techs = n.techniques || {};
     const current = techs.slide_to >= 0 ? techs.slide_to : '';
-    const val = prompt('Slide to fret (-1 or empty = no slide):', current);
+    const val = await _editorPromptText({
+        title: 'Slide', label: 'Slide to fret (-1 or empty = no slide)',
+        value: String(current),
+    });
     if (val === null) return;
     if (!n.techniques) n.techniques = {};
     const fret = _parseFretInput(val);
@@ -2120,12 +2133,16 @@ function promptSlide(idx) {
     _renderInspector();
 }
 
-function promptSlideUnpitch(idx) {
+async function promptSlideUnpitch(idx) {
     hideContextMenu();
     const n = notes()[idx];
     const techs = n.techniques || {};
     const current = techs.slide_unpitch_to >= 0 ? techs.slide_unpitch_to : '';
-    const val = prompt('Slide unpitched to fret (-1 or empty = no slide):', current);
+    const val = await _editorPromptText({
+        title: 'Unpitched Slide',
+        label: 'Slide unpitched to fret (-1 or empty = no slide)',
+        value: String(current),
+    });
     if (val === null) return;
     if (!n.techniques) n.techniques = {};
     const fret = _parseFretInput(val);
@@ -3568,6 +3585,110 @@ function _installModalKeyboard(modal, inner, onClose) {
     };
     modal.addEventListener('keydown', handler);
     return handler;
+}
+
+// Cancel hook for the currently-open `_editorPromptText` modal (null when
+// none is open). Lets a newly-opened prompt settle the previous one as a
+// cancel so its awaiter never hangs.
+let _editorPromptCancel = null;
+
+// In-app replacement for `window.prompt()`, which Electron (the desktop
+// app) does not implement — there it returns null and logs a warning, so
+// every prompt-based editor action (add/rename section, edit fret/bend/
+// slide, edit anchor) silently no-ops on desktop while their no-prompt
+// siblings like Delete still work (issue #480). Returns a Promise that
+// resolves to the entered string on OK/Enter (the empty string is a valid
+// OK, matching `prompt()`), or null on Cancel/Escape. (Clicking the dimmed
+// overlay does not dismiss — same as the editor's other modals, which
+// re-focus the dialog instead; use Cancel/Escape.)
+function _editorPromptText({ title = '', label = '', value = '', placeholder = '' } = {}) {
+    return new Promise((resolve) => {
+        // Settle any still-open prompt as a cancel BEFORE replacing it, so
+        // an in-flight `await` can't hang forever when a second prompt
+        // opens (e.g. two quick context-menu actions). `_editorPromptCancel`
+        // holds the live prompt's cancel hook; invoking it resolves that
+        // Promise with null and clears the ref.
+        if (_editorPromptCancel) _editorPromptCancel();
+        document.getElementById('editor-text-prompt')?.remove();
+
+        const modal = document.createElement('div');
+        modal.id = 'editor-text-prompt';
+        modal.className = 'fixed inset-0 bg-black/70 z-50 flex items-center justify-center';
+
+        const inner = document.createElement('div');
+        inner.className = 'bg-dark-800 border border-gray-700 rounded-lg p-6 max-w-sm w-full mx-4';
+
+        let settled = false;
+        const done = (val) => {
+            if (settled) return;
+            settled = true;
+            _editorPromptCancel = null;
+            modal.remove();
+            resolve(val);
+        };
+
+        // Dialog semantics so assistive tech announces the modal context
+        // and that focus is trapped inside it.
+        const inputId = 'editor-text-prompt-input';
+        inner.setAttribute('role', 'dialog');
+        inner.setAttribute('aria-modal', 'true');
+
+        if (title) {
+            const h = document.createElement('h3');
+            h.id = 'editor-text-prompt-title';
+            h.className = 'text-lg font-semibold mb-3';
+            h.textContent = title;
+            inner.appendChild(h);
+            inner.setAttribute('aria-labelledby', h.id);
+        } else {
+            inner.setAttribute('aria-label', label || 'Input');
+        }
+        if (label) {
+            const l = document.createElement('label');
+            l.htmlFor = inputId;
+            l.className = 'block text-xs text-gray-400 mb-1';
+            l.textContent = label;
+            inner.appendChild(l);
+        }
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.id = inputId;
+        input.value = value;
+        input.placeholder = placeholder;
+        // When there's no visible <label>, give screen readers a name.
+        if (!label) input.setAttribute('aria-label', title || 'Value');
+        input.className = 'w-full px-2 py-1 bg-dark-700 border border-gray-600 rounded text-sm mb-4';
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); done(input.value); }
+        });
+        inner.appendChild(input);
+
+        const row = document.createElement('div');
+        row.className = 'flex justify-end gap-2';
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'px-3 py-1 bg-dark-700 hover:bg-dark-600 rounded text-sm';
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.onclick = () => done(null);
+        const okBtn = document.createElement('button');
+        okBtn.type = 'button';
+        okBtn.className = 'px-3 py-1 bg-blue-700 hover:bg-blue-600 rounded text-sm';
+        okBtn.textContent = 'OK';
+        okBtn.onclick = () => done(input.value);
+        row.appendChild(cancelBtn);
+        row.appendChild(okBtn);
+        inner.appendChild(row);
+
+        modal.appendChild(inner);
+        // Escape resolves as a cancel (null); the backdrop only re-focuses.
+        _installModalKeyboard(modal, inner, () => done(null));
+        // Expose this prompt's cancel so a later prompt can settle it.
+        _editorPromptCancel = () => done(null);
+        document.body.appendChild(modal);
+        input.focus();
+        input.select();
+    });
 }
 
 window.editorShowNewFormatPicker = () => {
@@ -8133,11 +8254,15 @@ function onAnchorLaneContextMenu(e, x, y) {
     const editBtn = document.createElement('button');
     editBtn.className = 'w-full text-left px-3 py-1 text-xs hover:bg-dark-500';
     editBtn.textContent = `Edit fret/width (currently ${hit.fret}+${hit.width})`;
-    editBtn.onclick = () => {
+    editBtn.onclick = async () => {
         hideContextMenu();
-        const fretStr = prompt('Anchor fret (1–24):', String(hit.fret));
+        const fretStr = await _editorPromptText({
+            title: 'Edit Anchor', label: 'Anchor fret (1–24)', value: String(hit.fret),
+        });
         if (fretStr === null) return;
-        const widthStr = prompt('Anchor width (frets, 1–24):', String(hit.width));
+        const widthStr = await _editorPromptText({
+            title: 'Edit Anchor', label: 'Anchor width (frets, 1–24)', value: String(hit.width),
+        });
         if (widthStr === null) return;
         // Strict-integer parse matching `_parseFretInput` semantics so
         // out-of-range / non-decimal input rejects rather than
