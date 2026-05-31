@@ -2889,8 +2889,18 @@ def setup(app, context):
         """Upload a GP file and return track listing."""
         from lib.gp2rs import list_tracks
 
+        # `file.filename` is attacker-controlled; using it raw in the temp
+        # path let `../` escape the mkdtemp sandbox (arbitrary file write).
+        # Validate the extension against a whitelist (the browser accept
+        # filter is advisory only) and write to a fixed base name — same
+        # pattern as import_midi below / create_sloppak above.
+        _KNOWN_GP_EXTS = {".gp", ".gp3", ".gp4", ".gp5", ".gpx"}
+        in_ext = Path(file.filename or "").suffix.lower()
+        if in_ext not in _KNOWN_GP_EXTS:
+            return JSONResponse(
+                {"error": "Only .gp/.gp3/.gp4/.gp5/.gpx files are accepted"}, 400)
         tmp = tempfile.mkdtemp(prefix="slopsmith_gp_")
-        gp_path = os.path.join(tmp, file.filename)
+        gp_path = os.path.join(tmp, "import" + in_ext)
         content = await file.read()
         Path(gp_path).write_bytes(content)
 
