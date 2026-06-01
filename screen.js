@@ -3757,7 +3757,13 @@ window.editorShowNewFormatPicker = () => {
 };
 
 window.editorShowCreateModal = () => {
-    createState = { gpPath: null, tracks: null, audioUrl: null, audioMode: 'file', artPath: null };
+    // Include the GP-audio-sync fields so a prior import session's
+    // gp8AudioMode / autoSyncAudioUrl / lastSync can't leak into this one
+    // (which would apply the previous song's audio/offset to a new import).
+    createState = {
+        gpPath: null, tracks: null, audioUrl: null, audioMode: 'file', artPath: null,
+        gp8AudioMode: 'none', autoSyncAudioUrl: null, lastSync: null,
+    };
     document.getElementById('editor-create-modal').classList.remove('hidden');
     document.getElementById('editor-create-tracks').classList.add('hidden');
     document.getElementById('editor-create-go').disabled = true;
@@ -3770,6 +3776,15 @@ window.editorShowCreateModal = () => {
     document.getElementById('editor-create-artist').value = '';
     document.getElementById('editor-create-album').value = '';
     document.getElementById('editor-create-year').value = '';
+    // Reset the GP8/auto-sync UI so stale banner/section/refine state from a
+    // previous session isn't shown before a file is chosen.
+    document.getElementById('editor-gp8-audio-banner')?.classList.add('hidden');
+    document.getElementById('editor-autosync-section')?.classList.add('hidden');
+    document.getElementById('editor-refine-row')?.classList.add('hidden');
+    const _gas = document.getElementById('editor-autosync-status');
+    if (_gas) _gas.textContent = '';
+    const _refineStatus = document.getElementById('editor-refine-status');
+    if (_refineStatus) _refineStatus.textContent = '';
     editorSetAudioMode('file');
 };
 
@@ -4113,6 +4128,37 @@ window.editorGPFileSelected = async (input) => {
             document.getElementById('editor-create-title').value = stem;
         }
 
+        // Show/hide GP8 embedded audio banner and auto-sync section
+        const _banner = document.getElementById('editor-gp8-audio-banner');
+        const _syncSec = document.getElementById('editor-autosync-section');
+        createState.gp8AudioMode = 'none';
+        createState.autoSyncAudioUrl = null;
+        // Clear any sync result from a previously-selected GP file in this same
+        // modal, so editorDoCreate() doesn't seed a stale audio_offset (from the
+        // old file) into the conversion of this new one. Also hide the refine
+        // row, which only applies to a live sync result.
+        createState.lastSync = null;
+        const _refineRow = document.getElementById('editor-refine-row');
+        if (_refineRow) _refineRow.classList.add('hidden');
+        // Also reset the auto-sync UI: clear the status text (so it doesn't
+        // still read "ready" against empty state) and the file input value (so
+        // re-selecting the same audio file fires a fresh change event).
+        const _asStatus = document.getElementById('editor-autosync-status');
+        if (_asStatus) _asStatus.textContent = '';
+        const _asInput = document.getElementById('editor-autosync-audio');
+        if (_asInput) _asInput.value = '';
+        if (data.has_embedded_audio) {
+            document.getElementById('editor-gp8-sync-count').textContent = data.sync_point_count || 0;
+            if (_banner) _banner.classList.remove('hidden');
+            if (_syncSec) _syncSec.classList.add('hidden');
+            editorSetGP8AudioMode('embedded');
+        } else {
+            if (_banner) _banner.classList.add('hidden');
+            // Show auto-sync section for ALL GP formats — gp_autosync works on GP3-GP8
+            if (_syncSec) _syncSec.classList.remove('hidden');
+            createState.gp8AudioMode = 'none';
+        }
+
         status.textContent = `Parsed: ${data.tracks.length} tracks found`;
         updateCreateButton();
     } catch (e) {
@@ -4183,13 +4229,95 @@ function updateCreateButton() {
     document.getElementById('editor-create-go').disabled = !hasGP;
 }
 
-// Wire up input change events for enabling the create button
+// Wire up input change events for enabling the create button. Changing the
+// Step 2 audio inputs also invalidates a cached upload URL — otherwise
+// editorDoCreate() skips re-upload (it only uploads when audioUrl is unset)
+// and reuses the previously-selected file/URL.
 document.addEventListener('change', (e) => {
-    if (e.target.id === 'editor-create-audio') updateCreateButton();
+    if (e.target.id === 'editor-create-audio') {
+        createState.audioUrl = null;
+        updateCreateButton();
+    }
 });
 document.addEventListener('input', (e) => {
-    if (e.target.id === 'editor-create-yt-url') updateCreateButton();
+    if (e.target.id === 'editor-create-yt-url') {
+        createState.audioUrl = null;
+        updateCreateButton();
+    }
 });
+
+
+window.editorSetGP8AudioMode = (mode) => {
+    createState.gp8AudioMode = mode;
+    const embBtn = document.getElementById('editor-gp8-btn-embedded');
+    const uplBtn = document.getElementById('editor-gp8-btn-upload');
+    const syncSec = document.getElementById('editor-autosync-section');
+    // 'upload' and 'autosync' are both the manual-audio path — treat identically
+    const isManual = (mode === 'upload' || mode === 'autosync');
+    if (embBtn) embBtn.className = mode === 'embedded'
+        ? 'px-2 py-1 rounded text-xs font-medium bg-accent text-white'
+        : 'px-2 py-1 rounded text-xs font-medium bg-dark-600 text-gray-300 hover:bg-dark-500';
+    if (uplBtn) uplBtn.className = isManual
+        ? 'px-2 py-1 rounded text-xs font-medium bg-accent text-white'
+        : 'px-2 py-1 rounded text-xs font-medium bg-dark-600 text-gray-300 hover:bg-dark-500';
+    if (syncSec) syncSec.classList.toggle('hidden', mode === 'embedded');
+};
+
+window.editorAutoSyncAudioSelected = async (input) => {
+    if (!input.files.length) return;
+    const file = input.files[0];
+    const status = document.getElementById('editor-autosync-status');
+    if (status) status.textContent = 'Uploading audio...';
+    const form = new FormData();
+    form.append('file', file);
+    try {
+        const resp = await fetch('/api/plugins/editor/upload-audio', { method: 'POST', body: form });
+        const data = await resp.json();
+        if (data.error) { if (status) status.textContent = 'Upload failed: ' + data.error; return; }
+        createState.autoSyncAudioUrl = data.audio_url;
+        createState.gp8AudioMode = 'autosync';
+        // Clear any previous sync result so editorDoCreate() re-runs autosync
+        // rather than reusing a stale offset from a prior upload
+        createState.lastSync = null;
+        const _rr = document.getElementById('editor-refine-row');
+        if (_rr) _rr.classList.add('hidden');
+        if (status) status.textContent = `✓ ${file.name} ready for auto-sync`;
+    } catch (e) {
+        if (status) status.textContent = 'Upload failed: ' + e.message;
+    }
+};
+
+window.editorRefineSync = async () => {
+    if (!createState.lastSync || !createState.autoSyncAudioUrl) return;
+    const barsPerPoint = Math.max(1, parseInt(document.getElementById('editor-refine-bars').value) || 8);
+    const status = document.getElementById('editor-refine-status');
+    const btn = document.getElementById('editor-refine-btn');
+    if (status) status.textContent = 'Refining...';
+    if (btn) btn.disabled = true;
+    try {
+        const resp = await fetch('/api/plugins/editor/refine-sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                audio_url: createState.autoSyncAudioUrl,
+                audio_offset: createState.lastSync.audio_offset,
+                sync_points: createState.lastSync.sync_points || [],
+                bars_per_point: barsPerPoint,
+            }),
+        });
+        const data = await resp.json();
+        if (data.error) {
+            if (status) status.textContent = `Failed: ${data.error}`;
+        } else {
+            createState.lastSync = { ...createState.lastSync, ...data };
+            if (status) status.textContent = `✓ ${data.sync_point_count} points refined, offset ${(data.audio_offset ?? 0).toFixed(3)}s`;
+        }
+    } catch (e) {
+        if (status) status.textContent = `Error: ${e.message}`;
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+};
 
 window.editorDoCreate = async () => {
     if (!createState.gpPath) return;
@@ -4197,21 +4325,116 @@ window.editorDoCreate = async () => {
     const btn = document.getElementById('editor-create-go');
     btn.disabled = true;
 
-    // Upload/download audio first
-    const hasAudioInput = createState.audioMode === 'youtube'
-        ? !!document.getElementById('editor-create-yt-url').value.trim()
-        : !!(document.getElementById('editor-create-audio').files || []).length;
+    // 'upload' (user clicked "Supply own audio") and 'autosync' are the same
+    // manual-audio path — the auto-sync uploader provides createState
+    // .autoSyncAudioUrl for both. Normalise so the offset/audio_url/skip logic
+    // below doesn't treat a not-yet-flipped 'upload' as a no-audio import.
+    const _gpAudioMode = (createState.gp8AudioMode === 'upload')
+        ? 'autosync' : (createState.gp8AudioMode || 'none');
 
-    if (hasAudioInput && !createState.audioUrl) {
-        const ok = await uploadCreateAudio();
-        if (!ok) { btn.disabled = false; return; }
+    // Upload/download the Step-2 audio first — but only in modes where it's the
+    // source of truth. In embedded mode the GP8 OGG is extracted server-side,
+    // and in autosync mode the audio came from the auto-sync uploader, so a
+    // stale/invalid Step-2 value must not block (or be downloaded for) the
+    // import.
+    if (_gpAudioMode !== 'embedded' && _gpAudioMode !== 'autosync') {
+        const hasAudioInput = createState.audioMode === 'youtube'
+            ? !!document.getElementById('editor-create-yt-url').value.trim()
+            : !!(document.getElementById('editor-create-audio').files || []).length;
+
+        if (hasAudioInput && !createState.audioUrl) {
+            const ok = await uploadCreateAudio();
+            if (!ok) { btn.disabled = false; return; }
+        }
     }
 
     // Get selected track indices
     const checkboxes = document.querySelectorAll('#editor-create-track-list input[type=checkbox]:checked:not(:disabled)');
     const trackIndices = [...checkboxes].map(cb => parseInt(cb.value));
 
+    // Auto-sync: align tab to audio before conversion if user supplied audio.
+    // Only carry a prior sync offset forward in autosync mode — in embedded /
+    // manual modes a leftover lastSync offset would be sent to convert-gp (and
+    // in embedded mode would override the GP8 FramePadding-derived offset),
+    // misaligning the import.
+    let _autoSyncOffset = _gpAudioMode === 'autosync'
+        ? (createState.lastSync?.audio_offset ?? null)
+        : null;
+    // "Supply own audio" was chosen but no audio file was uploaded — don't
+    // silently import with no audio; prompt the user to pick a file (or switch
+    // back to embedded/MIDI).
+    if (_gpAudioMode === 'autosync' && !createState.autoSyncAudioUrl) {
+        status.textContent = 'Select an audio file for auto-sync, or choose a different audio option.';
+        btn.disabled = false;
+        return;
+    }
+    if (_gpAudioMode === 'autosync' && createState.autoSyncAudioUrl && _autoSyncOffset === null) {
+        status.textContent = 'Auto-syncing tab to audio (~10s)...';
+        try {
+            const syncResp = await fetch('/api/plugins/editor/autosync-gp', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    gp_path: createState.gpPath,
+                    audio_url: createState.autoSyncAudioUrl,
+                }),
+            });
+            const syncData = await syncResp.json();
+            if (syncData.ok) {
+                _autoSyncOffset = syncData.audio_offset;
+                createState.lastSync = syncData;
+                // Show refine row and pause — let user optionally refine
+                // before clicking Import again to proceed to conversion.
+                const _refineRow = document.getElementById('editor-refine-row');
+                if (_refineRow) _refineRow.classList.remove('hidden');
+                const _goBtn = document.getElementById('editor-create-go');
+                if (_goBtn) _goBtn.textContent = 'Import & Open in Editor';
+                status.textContent = `✓ Synced: ${syncData.sync_point_count} points, offset ${(_autoSyncOffset ?? 0).toFixed(3)}s — optionally refine below, then click Import.`;
+                // Re-enable Import button so user can click again to convert
+                if (_goBtn) {
+                    _goBtn.disabled = false;
+                    _goBtn.removeAttribute('aria-disabled');
+                    _goBtn.focus();
+                }
+                // Store offset and return — user clicks Import again to convert
+                createState.lastSync.audio_offset = _autoSyncOffset;
+                return;
+            } else {
+                // Explicit auto-sync was requested but failed — don't silently
+                // import a misaligned chart at offset 0. Stop and let the user
+                // decide (retry, or remove the audio via ✕ to import unsynced).
+                status.textContent = `Auto-sync failed: ${syncData.error || 'unknown error'}. `
+                    + 'Click Import to retry, or remove the audio (✕) to import without sync.';
+                btn.disabled = false;
+                return;
+            }
+        } catch (_) {
+            status.textContent = 'Auto-sync request failed (network/server). '
+                + 'Click Import to retry, or remove the audio (✕) to import without sync.';
+            btn.disabled = false;
+            return;
+        }
+    }
+
     status.textContent = 'Converting Guitar Pro to Rocksmith...';
+
+    // Resolve which audio URL to send to convert-gp and persist it so
+    // editorBuild() uses the same value on subsequent builds.
+    //   - autosync: the uploaded auto-sync audio
+    //   - embedded: send empty — the backend extracts the GP8 OGG, and a stale
+    //     user URL here would (a) mask an extraction failure and (b) be used
+    //     instead of the embedded track. The extracted URL is persisted from
+    //     the response below.
+    //   - otherwise: whatever audio the user supplied in Step 2.
+    let _convertAudioUrl;
+    if (_gpAudioMode === 'embedded') {
+        _convertAudioUrl = '';
+    } else if (_gpAudioMode === 'autosync' && createState.autoSyncAudioUrl) {
+        _convertAudioUrl = createState.autoSyncAudioUrl;
+    } else {
+        _convertAudioUrl = createState.audioUrl || '';
+    }
+    if (_convertAudioUrl) createState.audioUrl = _convertAudioUrl;
 
     try {
         const resp = await fetch('/api/plugins/editor/convert-gp', {
@@ -4219,7 +4442,11 @@ window.editorDoCreate = async () => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 gp_path: createState.gpPath,
-                audio_url: createState.audioUrl || '',
+                audio_url: _convertAudioUrl,
+                // Only 'embedded' changes backend behaviour; omit the field
+                // otherwise to keep the API surface tight.
+                ...(_gpAudioMode === 'embedded' ? { audio_mode: 'embedded' } : {}),
+                ...(_autoSyncOffset !== null ? { audio_offset: _autoSyncOffset } : {}),
                 track_indices: trackIndices.length ? trackIndices : null,
                 title: document.getElementById('editor-create-title').value || 'Untitled',
                 artist: document.getElementById('editor-create-artist').value || 'Unknown',
@@ -4229,6 +4456,11 @@ window.editorDoCreate = async () => {
         });
         const data = await resp.json();
         if (data.error) { status.textContent = 'Error: ' + data.error; btn.disabled = false; return; }
+
+        // Persist the audio URL the backend actually used (for embedded mode this
+        // is the extracted GP8 OGG, only known now) so editorBuild() and later
+        // build requests reuse it instead of an empty/stale value.
+        if (data.audio_url) createState.audioUrl = data.audio_url;
 
         // Load into editor
         editorHideCreateModal();

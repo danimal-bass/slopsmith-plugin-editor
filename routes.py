@@ -2915,7 +2915,201 @@ def setup(app, context):
             shutil.rmtree(tmp, ignore_errors=True)
             return JSONResponse({"error": f"Failed to parse GP file: {e}"}, 500)
 
-        return {"gp_path": gp_path, "tracks": tracks}
+        # Detect GP8 embedded audio so frontend can show sync options. This
+        # parses the GP file and can be CPU-heavy, so run it off the event loop
+        # (like list_tracks above) to avoid stalling concurrent requests.
+        def _detect_embedded():
+            try:
+                from lib.gp8_audio_sync import has_embedded_audio, extract_sync
+                if has_embedded_audio(gp_path):
+                    _sync = extract_sync(gp_path)
+                    return True, (len(_sync.sync_points) if _sync else 0)
+            except ImportError:
+                pass  # gp8_audio_sync not present — detection is optional
+            except Exception as _dexc:
+                import logging as _elog
+                _elog.getLogger("slopsmith.plugin.editor").debug(
+                    "GP8 embedded-audio detection failed for %s: %s", gp_path, _dexc
+                )
+            return False, 0
+
+        has_audio, sync_count = await asyncio.get_event_loop().run_in_executor(
+            None, _detect_embedded
+        )
+
+        return {"gp_path": gp_path, "tracks": tracks,
+                "has_embedded_audio": has_audio,
+                "sync_point_count": sync_count}
+
+
+
+    # ── Auto-sync GP file to uploaded audio ─────────────────────────
+    @app.post("/api/plugins/editor/autosync-gp")
+    async def autosync_gp(data: dict):
+        """Auto-sync a GP file to a user-supplied audio file.
+
+        Runs lib.gp_autosync.auto_sync() (two-stage DTW + onset phase sweep)
+        and returns audio_offset and sync_points for use in convert-gp.
+        Falls back with a clear 503 if librosa is not installed.
+        """
+        gp_path_raw = (data or {}).get("gp_path", "")
+        audio_url = (data or {}).get("audio_url", "")
+
+        validated = _validate_editor_upload_path(gp_path_raw, "slopsmith_gp_")
+        if not validated:
+            return JSONResponse({"error": "GP file not found"}, 400)
+        if not isinstance(audio_url, str) or not audio_url.strip():
+            return JSONResponse({"error": "audio_url required"}, 400)
+
+        audio_path = _resolve_storage_url(audio_url)
+        if not audio_path or not audio_path.exists():
+            return JSONResponse({"error": "Audio file not found"}, 400)
+
+        try:
+            from lib.gp_autosync import auto_sync, is_available
+        except ImportError:
+            return JSONResponse(
+                {"error": "Auto-sync requires librosa "
+                          "(install the lyrics-karaoke plugin or: pip install librosa)"},
+                503,
+            )
+
+        if not is_available():
+            return JSONResponse(
+                {"error": "librosa not available — install it to use auto-sync"}, 503)
+
+        def _run():
+            return auto_sync(str(validated), str(audio_path))
+
+        try:
+            sync = await asyncio.get_running_loop().run_in_executor(None, _run)
+            return {
+                "ok": True,
+                "audio_offset": sync.audio_offset,
+                "sync_point_count": len(sync.sync_points),
+                "sync_points": [
+                    {
+                        "bar": sp.bar,
+                        "time_secs": round(sp.time_secs, 3),
+                        "modified_bpm": round(sp.modified_tempo, 2),
+                        "original_bpm": round(sp.original_tempo, 2),
+                    }
+                    for sp in sync.sync_points
+                ],
+            }
+        except Exception:
+            import logging as _elog
+            _elog.getLogger("slopsmith.plugin.editor").exception("autosync-gp failed")
+            return JSONResponse({"error": "Auto-sync failed. See server logs for details."}, 500)
+
+    # ── Refine sync points to ~5ms accuracy ──────────────────────────
+    @app.post("/api/plugins/editor/refine-sync")
+    async def refine_sync_ep(data: dict):
+        """Refine coarse auto-sync points to ~5ms per-bar accuracy.
+
+        Takes the sync data returned by autosync-gp, runs a phase sweep
+        on every sync point at the requested bars_per_point interval.
+        Returns updated audio_offset and refined sync_points.
+        """
+        audio_url = (data or {}).get("audio_url", "")
+        sync_points_raw = (data or {}).get("sync_points", [])
+        try:
+            audio_offset = float((data or {}).get("audio_offset", 0.0))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "audio_offset must be a number"}, 400)
+        if not math.isfinite(audio_offset):
+            return JSONResponse({"error": "audio_offset must be finite"}, 400)
+        try:
+            bars_per_point = max(1, min(int((data or {}).get("bars_per_point", 8)), 64))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "bars_per_point must be an integer (1–64)"}, 400)
+
+        if not isinstance(audio_url, str) or not audio_url.strip():
+            return JSONResponse({"error": "audio_url required"}, 400)
+
+        audio_path = _resolve_storage_url(audio_url)
+        if not audio_path or not audio_path.exists():
+            return JSONResponse({"error": "Audio file not found"}, 400)
+
+        try:
+            from lib.gp_autosync import refine_sync, is_available
+            from lib.gp8_audio_sync import GpSyncData, SyncPoint
+        except ImportError:
+            return JSONResponse(
+                {"error": "refine_sync requires librosa (pip install librosa)"}, 503)
+
+        if not is_available():
+            return JSONResponse({"error": "librosa not available"}, 503)
+
+        # Validate sync_points_raw before constructing SyncPoints
+        if not isinstance(sync_points_raw, list):
+            return JSONResponse({"error": "sync_points must be a list"}, 400)
+        # Bound the list: a real song has at most a few hundred bars, so a
+        # larger payload is malformed/abusive — reject before doing the work.
+        if len(sync_points_raw) > 2000:
+            return JSONResponse({"error": "too many sync_points (max 2000)"}, 400)
+        _required_keys = {"bar", "time_secs", "modified_bpm", "original_bpm"}
+        for _i, _sp in enumerate(sync_points_raw):
+            if not isinstance(_sp, dict) or not _required_keys.issubset(_sp):
+                return JSONResponse(
+                    {"error": f"sync_points[{_i}] missing required keys: {_required_keys}"},
+                    400,
+                )
+            try:
+                _bar = int(_sp["bar"])
+                _tsec = float(_sp["time_secs"])
+                _mbpm = float(_sp["modified_bpm"])
+                _obpm = float(_sp["original_bpm"])
+            except (TypeError, ValueError):
+                return JSONResponse(
+                    {"error": f"sync_points[{_i}] contains non-numeric values"}, 400
+                )
+            # Reject NaN/Inf (float() accepts "nan"/"inf") and out-of-range
+            # values before they reach the phase-sweep math.
+            if (not all(math.isfinite(_v) for _v in (_tsec, _mbpm, _obpm))
+                    or _bar < 0 or _tsec < 0 or _mbpm <= 0 or _obpm <= 0):
+                return JSONResponse(
+                    {"error": f"sync_points[{_i}] has out-of-range values"}, 400
+                )
+
+        sync = GpSyncData(
+            audio_offset=audio_offset,
+            audio_asset_id='',
+            sync_points=[
+                SyncPoint(
+                    bar=int(sp["bar"]),
+                    time_secs=float(sp["time_secs"]),
+                    modified_tempo=float(sp["modified_bpm"]),
+                    original_tempo=float(sp["original_bpm"]),
+                )
+                for sp in sync_points_raw
+            ],
+        )
+
+        def _run():
+            return refine_sync(sync, str(audio_path),
+                               bars_per_point=bars_per_point)
+
+        try:
+            refined = await asyncio.get_running_loop().run_in_executor(None, _run)
+            return {
+                "ok": True,
+                "audio_offset": refined.audio_offset,
+                "sync_point_count": len(refined.sync_points),
+                "sync_points": [
+                    {
+                        "bar": sp.bar,
+                        "time_secs": round(sp.time_secs, 3),
+                        "modified_bpm": round(sp.modified_tempo, 2),
+                        "original_bpm": round(sp.original_tempo, 2),
+                    }
+                    for sp in refined.sync_points
+                ],
+            }
+        except Exception:
+            import logging as _elog
+            _elog.getLogger("slopsmith.plugin.editor").exception("refine-sync failed")
+            return JSONResponse({"error": "Refine failed. See server logs for details."}, 500)
 
     # ── MIDI import: list tracks ─────────────────────────────────────
 
@@ -3065,6 +3259,19 @@ def setup(app, context):
         gp_path = data.get("gp_path", "")
         audio_url = data.get("audio_url", "")
         audio_path = data.get("audio_path", "")  # local path in container
+        # Auto-sync may provide a pre-computed offset; use it if present. Reject
+        # a malformed/non-finite explicit value rather than silently using 0.0
+        # (which would import with the wrong alignment and no feedback).
+        _raw_offset = data.get("audio_offset")
+        if _raw_offset is None:
+            _provided_offset = 0.0
+        else:
+            try:
+                _provided_offset = float(_raw_offset)
+            except (TypeError, ValueError):
+                return JSONResponse({"error": "audio_offset must be a number"}, 400)
+            if not math.isfinite(_provided_offset):
+                return JSONResponse({"error": "audio_offset must be finite"}, 400)
         track_indices = data.get("track_indices")  # None = auto-select
         arrangement_names = data.get("arrangement_names")  # {idx: name}
         title = data.get("title", "")
@@ -3077,8 +3284,83 @@ def setup(app, context):
             return JSONResponse({"error": "GP file not found"}, 400)
         gp_path = str(validated_gp)
 
+        # Embedded mode needs the optional gp8_audio_sync module — degrade
+        # gracefully with a 503 up front (matching the PR's stated behaviour)
+        # rather than failing deep inside the conversion worker.
+        if data.get("audio_mode") == "embedded":
+            try:
+                import lib.gp8_audio_sync  # noqa: F401
+            except ImportError:
+                return JSONResponse(
+                    {"error": "GP8 embedded audio support is unavailable on this server "
+                              "(gp8_audio_sync / librosa not installed)."}, 503)
+
+        # Whether the client explicitly sent an offset — if so, never override it
+        # with the GP8-derived one below.
+        _client_sent_offset = "audio_offset" in (data or {})
+
         def _convert():
+            nonlocal audio_url, _provided_offset  # assigned below
             tmp = tempfile.mkdtemp(prefix="slopsmith_editor_create_")
+
+            # For GP8 embedded audio: extract the OGG and use it as the audio source
+            _audio_mode = data.get("audio_mode", "")
+            if _audio_mode == "embedded":
+                # Embedded mode uses ONLY the extracted GP8 track — ignore any
+                # client-supplied audio_url so a stale/extraneous value can't be
+                # used on extraction failure and can't defeat the fail-fast
+                # check below.
+                audio_url = None
+                try:
+                    from lib.gp8_audio_sync import extract_audio, extract_sync
+                    _ogg = extract_audio(gp_path, tmp)
+                    if _ogg:
+                        _title = data.get("title") or Path(gp_path).stem
+                        _audio_id = re.sub(r"[^a-zA-Z0-9_-]", "_", _title)[:60]
+                        if not _audio_id:
+                            # Title sanitised to empty — fall back to the GP stem.
+                            _audio_id = re.sub(r"[^a-zA-Z0-9_-]", "_", Path(gp_path).stem)[:60] or "gp_import"
+                        # Add the per-conversion temp dir's unique suffix so
+                        # concurrent imports / same-title songs don't overwrite
+                        # each other's editor_audio_*.ogg in STORAGE_DIR.
+                        _uniq = Path(tmp).name.replace("slopsmith_editor_create_", "")
+                        _audio_id = f"{_audio_id}_{_uniq}"
+                        _dest = STORAGE_DIR / f"editor_audio_{_audio_id}.ogg"
+                        shutil.copy2(_ogg, _dest)
+                        audio_url = f"{STORAGE_URL}/editor_audio_{_audio_id}.ogg"
+                        # Apply the embedded sync offset (GP8 FramePadding) so the
+                        # chart lines up with the backing track — unless the client
+                        # explicitly supplied its own offset.
+                        if not _client_sent_offset:
+                            try:
+                                _sync = extract_sync(gp_path)
+                                if _sync is not None:
+                                    _cand = float(_sync.audio_offset)
+                                    # Guard against a corrupt GP yielding NaN/Inf
+                                    # propagating into convert_file(); keep the
+                                    # default offset if not finite.
+                                    if math.isfinite(_cand):
+                                        _provided_offset = _cand
+                            except Exception as _sexc:
+                                import logging as _elog
+                                _elog.getLogger("slopsmith.plugin.editor").debug(
+                                    "embedded sync offset extraction failed for %s: %s", gp_path, _sexc
+                                )  # keep the default offset on any failure
+                except Exception as _exc:
+                    import logging as _elog
+                    _elog.getLogger("slopsmith.plugin.editor").debug(
+                        "embedded audio extraction failed for %s: %s", gp_path, _exc
+                    )
+                    # fall through with audio_url still None (reset above) — the
+                    # fail-fast check below then raises, since embedded mode must
+                    # not silently fall back to any other audio source.
+
+            # Fail fast if embedded mode was requested but no audio was produced
+            if _audio_mode == "embedded" and not audio_url:
+                raise RuntimeError(
+                    f"GP8 embedded audio extraction produced no output for {gp_path!r}. "
+                    "The file may not contain an embedded backing track, or extraction failed."
+                )
 
             # Auto-select tracks if none specified
             names_map = None
@@ -3093,6 +3375,7 @@ def setup(app, context):
             xml_paths = convert_file(
                 gp_path, tmp,
                 track_indices=indices,
+                audio_offset=_provided_offset,
                 arrangement_names=names_map,
             )
 
@@ -3138,7 +3421,6 @@ def setup(app, context):
                         ))
 
             # If we have a local audio file path, copy to static
-            nonlocal audio_url
             if audio_path and Path(audio_path).exists():
                 audio_id = re.sub(r"[^a-zA-Z0-9_-]", "_", title or "gp_import")[:60]
                 ext = Path(audio_path).suffix
