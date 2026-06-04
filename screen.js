@@ -2543,8 +2543,23 @@ async function showLoadModal() {
             S.songsList = [];
         }
     }
-    renderSongList(S.songsList);
+    // Don't dump the whole library on open — it can be thousands of rows.
+    // Show a prompt and populate results as the user types (see filterSongs).
+    // If the library is empty / the fetch failed, fall through to the
+    // existing "No CDLC files found" empty state instead of telling the user
+    // to search for something that isn't there.
+    if (S.songsList && S.songsList.length) renderSongPrompt();
+    else renderSongList(S.songsList || []);
     document.getElementById('editor-load-search').focus();
+}
+
+// Empty/initial state for the load list: prompt to search rather than
+// rendering every CDLC up front.
+function renderSongPrompt() {
+    const list = document.getElementById('editor-load-list');
+    if (list) {
+        list.innerHTML = '<div class="text-xs text-gray-500 p-3 text-center">Start typing to search your CDLC…</div>';
+    }
 }
 
 // Escape a string for safe interpolation into innerHTML. Covers the five
@@ -2591,8 +2606,12 @@ function renderSongList(files) {
         list.innerHTML = '<div class="text-xs text-gray-500 p-2">No CDLC files found</div>';
         return;
     }
+    // Cap the rendered rows so a broad query (e.g. a single letter) can't
+    // inject thousands of nodes; the search box narrows from here.
+    const CAP = 200;
+    const shown = files.slice(0, CAP);
     // Build the DOM imperatively so filenames never reach innerHTML.
-    for (const f of files) {
+    for (const f of shown) {
         const btn = document.createElement('button');
         btn.className = 'w-full text-left px-3 py-1.5 text-xs text-gray-300 hover:bg-dark-500 rounded flex items-center gap-2';
         btn.addEventListener('click', () => editorLoadFile(f.filename));
@@ -2612,13 +2631,22 @@ function renderSongList(files) {
 
         list.appendChild(btn);
     }
+    if (files.length > CAP) {
+        const more = document.createElement('div');
+        more.className = 'text-xs text-gray-500 p-2 text-center';
+        more.textContent = `Showing first ${CAP} of ${files.length} — refine your search`;
+        list.appendChild(more);
+    }
 }
 
 function filterSongs(q) {
     if (!S.songsList) return;
+    const query = (q || '').trim().toLowerCase();
+    // Empty query → show the prompt (or the empty state if there's nothing
+    // to search) instead of the entire library.
+    if (!query) { if (S.songsList.length) renderSongPrompt(); else renderSongList([]); return; }
     const list = _normalizeSongList(S.songsList);
-    const low = q.toLowerCase();
-    const filtered = list.filter(f => f.filename.toLowerCase().includes(low));
+    const filtered = list.filter(f => f.filename.toLowerCase().includes(query));
     renderSongList(filtered);
 }
 
@@ -4744,10 +4772,75 @@ window.editorApplyReplaceAudio = async () => {
 // Init
 // ════════════════════════════════════════════════════════════════════
 
+// In the fee[dB]ack v0.3.0 "v3" shell the editor renders inside #v3-main — a
+// scrolling region whose first child is the (tall, ~170px) #v3-topbar, with the
+// screens stacked below it. The legacy root uses `h-screen pt-16`, which makes
+// the editor a full 100vh tall (so it overflows past the topbar) and pads the
+// top for the now-hidden legacy navbar. In v3 we instead size the root to the
+// space left under the topbar — height: calc(100vh - <topbar height>) — and
+// keep it in normal flow, so the DAW gets a proper full height WITHOUT covering
+// the topbar's search/nav (a ResizeObserver tracks topbar height changes). The
+// classic UI is untouched.
+let _v3LayoutObs = null;
+let _v3TopbarWatch = null;
+function _applyV3Layout() {
+    if (!(window.slopsmith && window.slopsmith.uiVersion === 'v3')) return;
+    const screen = document.getElementById('plugin-editor');
+    const root = screen && screen.firstElementChild;
+    if (!screen || !root || screen.dataset.v3Layout === '1') return;
+    root.classList.remove('h-screen', 'pt-16');
+    // Mark the screen container (not just the root) so the shipped v3 theme
+    // sheet — scoped under [data-v3-layout="1"] — also reaches the editor's
+    // modals/dialogs, which are siblings of the root inside #plugin-editor.
+    screen.dataset.v3Layout = '1';
+    // Re-query the topbar each call so a topbar that mounts AFTER us is still
+    // accounted for (height falls back to full-viewport only while it's absent).
+    const fit = () => {
+        const tb = document.getElementById('v3-topbar');
+        const h = tb ? Math.round(tb.getBoundingClientRect().height) : 0;
+        root.style.height = 'calc(100vh - ' + h + 'px)';
+        // The wrapper height changed — recompute the canvas backing size and
+        // lane geometry (the window-resize path does this too).
+        if (typeof resizeCanvas === 'function') resizeCanvas();
+    };
+    // The editor plugin can initialise before the v3 shell mounts #v3-topbar.
+    // Keep fitting until the topbar exists, then attach a ResizeObserver to it
+    // (responsive wrap / async-filled content). Bounded so it can't spin forever.
+    let tries = 0;
+    const ensure = () => {
+        fit();
+        const tb = document.getElementById('v3-topbar');
+        if (tb) {
+            if (_v3TopbarWatch) { _v3TopbarWatch.disconnect(); _v3TopbarWatch = null; }
+            if (typeof ResizeObserver === 'function' && !_v3LayoutObs) {
+                _v3LayoutObs = new ResizeObserver(fit);
+                _v3LayoutObs.observe(tb);
+            }
+        } else if (tries++ < 120) {
+            requestAnimationFrame(ensure);
+        } else if (!_v3TopbarWatch && typeof MutationObserver === 'function' && document.body) {
+            // Topbar still absent after the rAF window — watch the DOM so an
+            // unusually late mount can't leave the editor stuck at
+            // calc(100vh - 0px). Disconnected as soon as the topbar appears.
+            _v3TopbarWatch = new MutationObserver(() => {
+                if (document.getElementById('v3-topbar')) ensure();
+            });
+            _v3TopbarWatch.observe(document.body, { childList: true, subtree: true });
+            // Never let the body observer linger: drop it after 10s even if the
+            // topbar never mounts, so it can't sit subtree-watching forever.
+            setTimeout(() => {
+                if (_v3TopbarWatch) { _v3TopbarWatch.disconnect(); _v3TopbarWatch = null; }
+            }, 10000);
+        }
+    };
+    ensure();
+}
+
 function init() {
     canvas = document.getElementById('editor-canvas');
     if (!canvas) return;
     ctx = canvas.getContext('2d');
+    _applyV3Layout();
     S.history = new EditHistory();
 
     // Restore the Tempo Map "apply to" scope preference.
