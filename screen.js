@@ -141,6 +141,12 @@ const S = {
     cursorTime: 0,
     audioCtx: null, audioBuffer: null, audioSource: null,
     playStartWall: 0, playStartTime: 0,
+    // Stem mixer — per-instrument live control when a stem-split sloppak is
+    // loaded. `stems` holds decoded buffers + gain state; empty for single-mix
+    // songs (which keep playing through `audioBuffer`). `stemSources` are the
+    // live nodes during playback.
+    stems: [],          // [{id, buffer, volume, muted, solo}]
+    stemSources: [],    // [{id, source, gain}] while playing
 
     // Waveform cache
     waveformPeaks: null,
@@ -2239,6 +2245,139 @@ async function loadAudio(url) {
     }
 }
 
+// ── Stem mixer ────────────────────────────────────────────────────────
+// Decode each per-instrument stem into its own AudioBuffer. Playback uses one
+// BufferSource per stem → per-stem GainNode → destination, all started at the
+// same offset on the shared AudioContext clock — sample-locked, no drift. The
+// combined audio_url still drives the waveform. Called from the load handler;
+// `stemDescs` is `data.stems` ([{id, url}]) for stem-split sloppaks.
+async function loadStems(stemDescs) {
+    S.stems = [];
+    S.stemSources = [];
+    if (Array.isArray(stemDescs) && stemDescs.length >= 2 && S.audioCtx) {
+        const loaded = [];
+        for (const sd of stemDescs) {
+            if (!sd || !sd.url) continue;
+            try {
+                const resp = await fetch(sd.url);
+                const buf = await resp.arrayBuffer();
+                const audioBuf = await S.audioCtx.decodeAudioData(buf);
+                loaded.push({
+                    id: sd.id || ('stem' + loaded.length),
+                    buffer: audioBuf, volume: 1, muted: false, solo: false,
+                });
+            } catch (e) {
+                console.error('Stem load error', sd && sd.id, e);
+            }
+        }
+        if (loaded.length >= 2) S.stems = loaded;
+    }
+    _refreshStemMixerButton();
+    if (!S.stems.length) _hideStemMixer();
+}
+
+// Effective gain for a stem given the kit's mute/solo state.
+function _stemEffectiveGain(stem) {
+    if (stem.muted) return 0;
+    const anySolo = S.stems.some(s => s.solo);
+    if (anySolo && !stem.solo) return 0;
+    return stem.volume;
+}
+
+// Push current gain state to the live GainNodes (smooth ramp avoids clicks).
+function _applyStemGains() {
+    if (!S.audioCtx) return;
+    const now = S.audioCtx.currentTime;
+    for (const ss of S.stemSources) {
+        const stem = S.stems.find(s => s.id === ss.id);
+        if (stem && ss.gain) {
+            ss.gain.gain.setTargetAtTime(_stemEffectiveGain(stem), now, 0.012);
+        }
+    }
+}
+
+// ── Stem mixer UI ─────────────────────────────────────────────────────
+const _STEM_LABELS = {
+    guitar: '🎸 Guitar', bass: '🎻 Bass', drums: '🥁 Drums',
+    vocals: '🎤 Vocals', piano: '🎹 Piano', other: '🎶 Other', full: 'Full Mix',
+};
+function _stemLabel(id) {
+    return _STEM_LABELS[id] || (id ? id.charAt(0).toUpperCase() + id.slice(1) : 'Stem');
+}
+
+function _refreshStemMixerButton() {
+    const btn = document.getElementById('editor-stems-mixer-btn');
+    if (btn) btn.classList.toggle('hidden', S.stems.length < 2);
+}
+
+function _hideStemMixer() {
+    document.getElementById('editor-stem-mixer')?.classList.add('hidden');
+}
+
+window.editorToggleStemMixer = () => {
+    const panel = document.getElementById('editor-stem-mixer');
+    if (!panel) return;
+    if (S.stems.length < 2) { panel.classList.add('hidden'); return; }
+    const willShow = panel.classList.contains('hidden');
+    panel.classList.toggle('hidden', !willShow);
+    if (willShow) _renderStemMixer();
+};
+
+function _renderStemMixer() {
+    const wrap = document.getElementById('editor-stem-mixer-rows');
+    if (!wrap) return;
+    const anySolo = S.stems.some(s => s.solo);
+    wrap.innerHTML = '';
+    for (const stem of S.stems) {
+        const row = document.createElement('div');
+        const dimmed = (anySolo && !stem.solo) || stem.muted;
+        row.className = 'flex items-center gap-1.5' + (dimmed ? ' opacity-50' : '');
+        const label = document.createElement('span');
+        label.className = 'text-xs w-20 shrink-0 truncate';
+        label.textContent = _stemLabel(stem.id);
+        const slider = document.createElement('input');
+        slider.type = 'range'; slider.min = '0'; slider.max = '100'; slider.step = '1';
+        slider.value = String(Math.round(stem.volume * 100));
+        slider.className = 'flex-1 accent-teal-400 cursor-pointer';
+        slider.oninput = () => editorSetStemVolume(stem.id, slider.value / 100);
+        const mute = document.createElement('button');
+        mute.type = 'button'; mute.textContent = 'M'; mute.title = 'Mute';
+        mute.className = 'w-6 h-6 rounded text-[11px] font-bold shrink-0 '
+            + (stem.muted ? 'bg-red-600 text-white' : 'bg-dark-600 text-gray-400 hover:bg-dark-500');
+        mute.onclick = () => editorToggleStemMute(stem.id);
+        const solo = document.createElement('button');
+        solo.type = 'button'; solo.textContent = 'S'; solo.title = 'Solo';
+        solo.className = 'w-6 h-6 rounded text-[11px] font-bold shrink-0 '
+            + (stem.solo ? 'bg-yellow-500 text-black' : 'bg-dark-600 text-gray-400 hover:bg-dark-500');
+        solo.onclick = () => editorToggleStemSolo(stem.id);
+        row.append(label, slider, mute, solo);
+        wrap.appendChild(row);
+    }
+}
+
+window.editorSetStemVolume = (id, v) => {
+    const stem = S.stems.find(s => s.id === id);
+    if (!stem) return;
+    stem.volume = Math.max(0, Math.min(1, v));
+    _applyStemGains();   // live; no re-render so the slider keeps focus
+};
+
+window.editorToggleStemMute = (id) => {
+    const stem = S.stems.find(s => s.id === id);
+    if (!stem) return;
+    stem.muted = !stem.muted;
+    _applyStemGains();
+    _renderStemMixer();
+};
+
+window.editorToggleStemSolo = (id) => {
+    const stem = S.stems.find(s => s.id === id);
+    if (!stem) return;
+    stem.solo = !stem.solo;
+    _applyStemGains();
+    _renderStemMixer();
+};
+
 function computeWaveform() {
     if (!S.audioBuffer) return;
     const data = S.audioBuffer.getChannelData(0);
@@ -2258,12 +2397,28 @@ function computeWaveform() {
 }
 
 function startPlayback() {
-    if (!S.audioBuffer || !S.audioCtx) return;
+    if (!S.audioCtx) return;
     if (S.audioCtx.state === 'suspended') S.audioCtx.resume();
-    S.audioSource = S.audioCtx.createBufferSource();
-    S.audioSource.buffer = S.audioBuffer;
-    S.audioSource.connect(S.audioCtx.destination);
-    S.audioSource.start(0, S.cursorTime);
+    if (S.stems.length >= 2) {
+        // Multi-stem playback: one source per stem, each via its own gain,
+        // all started at the same offset so they stay sample-locked.
+        S.stemSources = [];
+        for (const stem of S.stems) {
+            const src = S.audioCtx.createBufferSource();
+            src.buffer = stem.buffer;
+            const gain = S.audioCtx.createGain();
+            gain.gain.value = _stemEffectiveGain(stem);
+            src.connect(gain).connect(S.audioCtx.destination);
+            src.start(0, S.cursorTime);
+            S.stemSources.push({ id: stem.id, source: src, gain });
+        }
+    } else {
+        if (!S.audioBuffer) return;
+        S.audioSource = S.audioCtx.createBufferSource();
+        S.audioSource.buffer = S.audioBuffer;
+        S.audioSource.connect(S.audioCtx.destination);
+        S.audioSource.start(0, S.cursorTime);
+    }
     S.playStartWall = S.audioCtx.currentTime;
     S.playStartTime = S.cursorTime;
     S.playing = true;
@@ -2276,6 +2431,10 @@ function stopPlayback() {
         try { S.audioSource.stop(); } catch (_) {}
         S.audioSource = null;
     }
+    for (const ss of S.stemSources) {
+        try { ss.source.stop(); } catch (_) {}
+    }
+    S.stemSources = [];
     S.playing = false;
     updatePlayIcon();
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
@@ -2427,6 +2586,9 @@ async function loadCDLC(filename) {
         if (data.audio_url) {
             await loadAudio(data.audio_url);
         }
+        // Decode per-instrument stems (if this is a stem-split sloppak) so the
+        // stem mixer can balance them live. Falls back to the combined mix.
+        await loadStems(data.stems);
 
         draw();
         setStatus('Loaded: ' + S.artist + ' — ' + S.title);
@@ -2469,7 +2631,12 @@ function updateArrangementSelector() {
         // artefact and _save_psarc silently ignores the drum_tab payload,
         // so showing the button on PSARC would mislead users into thinking
         // drums will persist after save. Mirrors the +Keys button pattern.
-        drumsBtn.classList.toggle('hidden', !S.sessionId || S.format !== 'sloppak');
+        // Exception: a GP create-mode import that brought a drum_tab shows the
+        // button so the user can open the drum editor and see the imported
+        // hits (persisting them needs a sloppak build target).
+        const _createDrums = S.createMode && S.drumTab;
+        drumsBtn.classList.toggle(
+            'hidden', !S.sessionId || (S.format !== 'sloppak' && !_createDrums));
         if (S.drumTab) {
             const hitCount = (S.drumTab.hits || []).length;
             const kitCount = (S.drumTab.kit || []).length;
@@ -3719,71 +3886,6 @@ function _editorPromptText({ title = '', label = '', value = '', placeholder = '
     });
 }
 
-window.editorShowNewFormatPicker = () => {
-    // Remove any stale picker (e.g. opened twice).
-    document.getElementById('editor-new-format-picker')?.remove();
-
-    const modal = document.createElement('div');
-    modal.id = 'editor-new-format-picker';
-    modal.className = 'fixed inset-0 bg-black/70 z-50 flex items-center justify-center';
-
-    const inner = document.createElement('div');
-    inner.className = 'bg-dark-800 border border-gray-700 rounded-lg p-6 max-w-md w-full mx-4';
-
-    const title = document.createElement('h3');
-    title.className = 'text-lg font-semibold mb-4';
-    title.textContent = 'What are you making?';
-    inner.appendChild(title);
-
-    const mkBtn = (heading, blurb, onClick) => {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'w-full text-left p-3 mb-2 bg-dark-700 hover:bg-dark-600 rounded border border-gray-700';
-        const h = document.createElement('div');
-        h.className = 'font-medium text-sm';
-        h.textContent = heading;
-        const p = document.createElement('div');
-        p.className = 'text-xs text-gray-400 mt-1';
-        p.textContent = blurb;
-        b.appendChild(h); b.appendChild(p);
-        b.onclick = () => { modal.remove(); onClick(); };
-        return b;
-    };
-    inner.appendChild(mkBtn(
-        '🎵  Sloppak',
-        'Audio + chart with drum tab and stems available from the start. '
-        + 'Best for new songs.',
-        () => window.editorShowCreateSloppakModal(),
-    ));
-    inner.appendChild(mkBtn(
-        '🎸  PSARC',
-        'Classic Rocksmith CDLC. Use this for guitar/bass charts that '
-        + 'need the native Rocksmith format.',
-        () => window.editorShowCreateModal(),
-    ));
-
-    const cancel = document.createElement('div');
-    cancel.className = 'flex justify-end mt-2';
-    const cancelBtn = document.createElement('button');
-    cancelBtn.className = 'px-3 py-1 bg-dark-700 hover:bg-dark-600 rounded text-sm';
-    cancelBtn.textContent = 'Cancel';
-    cancelBtn.onclick = () => modal.remove();
-    cancel.appendChild(cancelBtn);
-    inner.appendChild(cancel);
-
-    modal.appendChild(inner);
-    // Keep global shortcuts (Space → play, Delete → erase notes, etc.)
-    // from firing while the picker is open, but handle Escape locally
-    // so keyboard users can dismiss without tabbing to Cancel.
-    _installModalKeyboard(modal, inner, () => modal.remove());
-    document.body.appendChild(modal);
-    // Move focus into the modal so subsequent keystrokes (Escape,
-    // Tab, etc.) bubble through this listener — otherwise focus
-    // stays on the toolbar "New…" button outside the modal and the
-    // global onKeyDown still gets keystrokes.
-    inner.querySelector('button')?.focus();
-};
-
 window.editorShowCreateModal = () => {
     // Include the GP-audio-sync fields so a prior import session's
     // gp8AudioMode / autoSyncAudioUrl / lastSync can't leak into this one
@@ -3791,6 +3893,7 @@ window.editorShowCreateModal = () => {
     createState = {
         gpPath: null, tracks: null, audioUrl: null, audioMode: 'file', artPath: null,
         gp8AudioMode: 'none', autoSyncAudioUrl: null, lastSync: null,
+        format: 'sloppak', arrChoice: 'Lead',
     };
     document.getElementById('editor-create-modal').classList.remove('hidden');
     document.getElementById('editor-create-tracks').classList.add('hidden');
@@ -3813,297 +3916,87 @@ window.editorShowCreateModal = () => {
     if (_gas) _gas.textContent = '';
     const _refineStatus = document.getElementById('editor-refine-status');
     if (_refineStatus) _refineStatus.textContent = '';
+    const drumCb = document.getElementById('editor-create-drum-tab');
+    if (drumCb) drumCb.checked = true;
     editorSetAudioMode('file');
+    editorSetCreateFormat('sloppak');
 };
 
 window.editorHideCreateModal = () => {
     document.getElementById('editor-create-modal').classList.add('hidden');
 };
 
-// ════════════════════════════════════════════════════════════════════
-// Sloppak-create modal — straight to sloppak mode with optional empty
-// drum_tab pre-initialised. POSTs multipart {audio, metadata JSON} to
-// /api/plugins/editor/create_sloppak; on success the editor opens the
-// newly-written sloppak via the existing loadCDLC path.
-// ════════════════════════════════════════════════════════════════════
+// ── Unified create modal: format toggle + blank-chart options ─────────
+// The "New…" button opens one modal carrying a Sloppak/PSARC format
+// toggle (the old two-step picker + bare sloppak modal are retired).
 
-window.editorShowCreateSloppakModal = () => {
-    document.getElementById('editor-create-sloppak-modal')?.remove();
+// Legacy alias — keep any stale caller working.
+window.editorShowNewFormatPicker = () => window.editorShowCreateModal();
 
-    let audioFile = null;
-
-    const modal = document.createElement('div');
-    modal.id = 'editor-create-sloppak-modal';
-    modal.className = 'fixed inset-0 bg-black/70 z-50 flex items-center justify-center';
-
-    const inner = document.createElement('div');
-    inner.className = 'bg-dark-800 border border-gray-700 rounded-lg p-6 max-w-xl w-full mx-4 max-h-[90vh] overflow-y-auto';
-
-    const title = document.createElement('h3');
-    title.className = 'text-lg font-semibold mb-1';
-    title.textContent = 'New Sloppak';
-    inner.appendChild(title);
-
-    const sub = document.createElement('p');
-    sub.className = 'text-xs text-gray-400 mb-4';
-    sub.textContent = 'Audio + chart in slopsmith\'s native sloppak format.';
-    inner.appendChild(sub);
-
-    // ── Audio drop / picker ─────────────────────────────────────────
-    // It's a <div> for layout reasons (drop targets need to accept
-    // dragover/drop, which is awkward on a native <button>), but
-    // semantically it behaves like a button — surface that to assistive
-    // tech via role + an accessible name, and to keyboards via the
-    // existing Space/Enter handler.
-    const dropZone = document.createElement('div');
-    dropZone.className = 'border-2 border-dashed border-gray-600 hover:border-gray-500 rounded p-6 mb-3 text-center cursor-pointer transition-colors';
-    dropZone.tabIndex = 0;
-    dropZone.setAttribute('role', 'button');
-    dropZone.setAttribute('aria-label',
-        'Pick or drop the audio file for the new sloppak');
-    const dropMsg = document.createElement('div');
-    dropMsg.className = 'text-sm text-gray-400';
-    dropMsg.textContent = 'Drop an audio file here, or click to pick';
-    const dropHint = document.createElement('div');
-    dropHint.className = 'text-xs text-gray-600 mt-1';
-    dropHint.textContent = 'mp3 / wav / flac / m4a / ogg';
-    dropZone.appendChild(dropMsg);
-    dropZone.appendChild(dropHint);
-
-    const hiddenFileInput = document.createElement('input');
-    hiddenFileInput.type = 'file';
-    hiddenFileInput.accept = 'audio/*,.mp3,.wav,.flac,.m4a,.ogg,.opus';
-    hiddenFileInput.className = 'hidden';
-    dropZone.appendChild(hiddenFileInput);
-
-    const setAudio = (file) => {
-        audioFile = file || null;
-        if (!file) {
-            dropMsg.textContent = 'Drop an audio file here, or click to pick';
-            dropMsg.className = 'text-sm text-gray-400';
-            dropHint.textContent = 'mp3 / wav / flac / m4a / ogg';
-            return;
+// Build the Lead/Rhythm/Bass buttons for the blank-sloppak path.
+function _editorBuildArrButtons() {
+    const wrap = document.getElementById('editor-create-arr-buttons');
+    if (!wrap) return;
+    if (!wrap.dataset.built) {
+        wrap.innerHTML = '';
+        for (const name of ['Lead', 'Rhythm', 'Bass']) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.dataset.arr = name;
+            b.textContent = name;
+            b.onclick = () => { createState.arrChoice = name; _editorRefreshArrButtons(); };
+            wrap.appendChild(b);
         }
-        dropMsg.textContent = `📂 ${file.name}`;
-        dropMsg.className = 'text-sm text-gray-200';
-        const mb = (file.size / 1048576).toFixed(1);
-        // .ogg uploads skip the ffmpeg re-encode pass server-side; the
-        // hint should reflect that rather than always promising a
-        // re-encode.
-        const isOgg = /\.ogg$/i.test(file.name || '');
-        dropHint.textContent = isOgg
-            ? `${mb} MB — kept as .ogg (no re-encode)`
-            : `${mb} MB — re-encoded to .ogg on create`;
-    };
-
-    dropZone.onclick = () => hiddenFileInput.click();
-    dropZone.onkeydown = (e) => {
-        if (e.key === ' ' || e.key === 'Enter') {
-            e.preventDefault();
-            hiddenFileInput.click();
-        }
-    };
-    hiddenFileInput.onchange = () => setAudio(hiddenFileInput.files?.[0] || null);
-    dropZone.ondragover = (e) => {
-        e.preventDefault();
-        dropZone.classList.add('border-blue-500');
-    };
-    dropZone.ondragleave = () => dropZone.classList.remove('border-blue-500');
-    dropZone.ondrop = (e) => {
-        e.preventDefault();
-        dropZone.classList.remove('border-blue-500');
-        setAudio(e.dataTransfer.files?.[0] || null);
-    };
-    inner.appendChild(dropZone);
-
-    // ── Metadata fields ─────────────────────────────────────────────
-    const mkRow = (label, el) => {
-        const row = document.createElement('div');
-        row.className = 'mb-2';
-        const lab = document.createElement('label');
-        lab.className = 'block text-xs text-gray-400 mb-1';
-        lab.textContent = label;
-        row.appendChild(lab);
-        row.appendChild(el);
-        return row;
-    };
-    const mkInput = (placeholder, type = 'text') => {
-        const i = document.createElement('input');
-        i.type = type;
-        i.placeholder = placeholder;
-        i.className = 'w-full px-2 py-1 bg-dark-700 border border-gray-700 rounded text-sm';
-        return i;
-    };
-
-    const titleInput = mkInput('Song title');
-    const artistInput = mkInput('Artist');
-    const albumInput = mkInput('Album (optional)');
-    const yearInput = mkInput('Year (optional)', 'number');
-    inner.appendChild(mkRow('Title', titleInput));
-    inner.appendChild(mkRow('Artist', artistInput));
-
-    const albumRow = document.createElement('div');
-    albumRow.className = 'grid grid-cols-3 gap-2 mb-2';
-    const albumWrap = mkRow('Album', albumInput); albumWrap.className = 'col-span-2 mb-0';
-    const yearWrap = mkRow('Year', yearInput); yearWrap.className = 'mb-0';
-    albumRow.appendChild(albumWrap);
-    albumRow.appendChild(yearWrap);
-    inner.appendChild(albumRow);
-
-    // ── Initial arrangement ────────────────────────────────────────
-    const arrRow = document.createElement('div');
-    arrRow.className = 'mb-2';
-    const arrLab = document.createElement('label');
-    arrLab.className = 'block text-xs text-gray-400 mb-1';
-    arrLab.textContent = 'Initial arrangement';
-    arrRow.appendChild(arrLab);
-    const arrButtons = document.createElement('div');
-    arrButtons.className = 'flex gap-1';
-    let arrChoice = 'Lead';
-    const refreshArrButtons = () => {
-        arrButtons.querySelectorAll('button').forEach(b => {
-            const on = b.dataset.arr === arrChoice;
-            b.className = 'px-3 py-1 rounded text-sm ' + (on
-                ? 'bg-blue-600 text-white'
-                : 'bg-dark-700 hover:bg-dark-600 text-gray-300');
-        });
-    };
-    for (const name of ['Lead', 'Rhythm', 'Bass']) {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.dataset.arr = name;
-        b.textContent = name;
-        b.onclick = () => { arrChoice = name; refreshArrButtons(); };
-        arrButtons.appendChild(b);
+        wrap.dataset.built = '1';
     }
-    refreshArrButtons();
-    arrRow.appendChild(arrButtons);
-    inner.appendChild(arrRow);
+    _editorRefreshArrButtons();
+}
 
-    const arrNote = document.createElement('p');
-    arrNote.className = 'text-xs text-gray-500 mb-3';
-    arrNote.textContent = 'Default tuning is E standard (Bass: BEAD-equivalent 4 strings). Adjust later from the editor toolbar.';
-    inner.appendChild(arrNote);
-
-    // ── Drum tab init ──────────────────────────────────────────────
-    const drumWrap = document.createElement('label');
-    drumWrap.className = 'flex items-center gap-2 mb-4 cursor-pointer';
-    const drumCb = document.createElement('input');
-    drumCb.type = 'checkbox';
-    drumCb.checked = true;
-    drumCb.className = 'cursor-pointer';
-    const drumLab = document.createElement('span');
-    drumLab.className = 'text-sm';
-    drumLab.textContent = 'Also start an empty drum tab';
-    drumWrap.appendChild(drumCb);
-    drumWrap.appendChild(drumLab);
-    inner.appendChild(drumWrap);
-
-    // ── Status + buttons ───────────────────────────────────────────
-    const status = document.createElement('div');
-    status.className = 'text-xs mb-2 min-h-[1em]';
-    inner.appendChild(status);
-
-    const buttons = document.createElement('div');
-    buttons.className = 'flex justify-end gap-2';
-    const cancelBtn = document.createElement('button');
-    cancelBtn.className = 'px-3 py-1 bg-dark-700 hover:bg-dark-600 rounded text-sm';
-    cancelBtn.textContent = 'Cancel';
-    cancelBtn.onclick = () => modal.remove();
-
-    let inFlight = false;
-    const createBtn = document.createElement('button');
-    createBtn.className = 'px-3 py-1 bg-green-700 hover:bg-green-600 rounded text-sm font-medium';
-    createBtn.textContent = 'Create';
-    createBtn.onclick = async () => {
-        if (!audioFile) {
-            status.textContent = 'Pick an audio file first.';
-            status.className = 'text-xs mb-2 min-h-[1em] text-red-400';
-            return;
-        }
-        const t = titleInput.value.trim();
-        const a = artistInput.value.trim();
-        if (!t) {
-            status.textContent = 'Title is required.';
-            status.className = 'text-xs mb-2 min-h-[1em] text-red-400';
-            titleInput.focus();
-            return;
-        }
-        if (!a) {
-            status.textContent = 'Artist is required.';
-            status.className = 'text-xs mb-2 min-h-[1em] text-red-400';
-            artistInput.focus();
-            return;
-        }
-        const yearRaw = yearInput.value.trim();
-        // Send year as a string verbatim — the backend extracts the
-        // 4-digit year via regex and accepts either int or str.
-        // `Number(yearRaw) || yearRaw` would coerce "1990.5" to a
-        // float which the strict backend validator rejects with 400.
-        const meta = {
-            title: t,
-            artist: a,
-            album: albumInput.value.trim(),
-            year: yearRaw,
-            initial_arrangement: arrChoice,
-            init_drum_tab: drumCb.checked,
-        };
-        const fd = new FormData();
-        fd.append('audio', audioFile);
-        fd.append('metadata', JSON.stringify(meta));
-
-        inFlight = true;
-        createBtn.disabled = true;
-        cancelBtn.disabled = true;
-        status.className = 'text-xs mb-2 min-h-[1em] text-gray-400';
-        status.textContent = 'Uploading + building sloppak…';
-        try {
-            const resp = await fetch('/api/plugins/editor/create_sloppak', {
-                method: 'POST', body: fd,
-            });
-            const data = await resp.json();
-            if (!resp.ok || !data.success) {
-                status.textContent = 'Error: ' + (data.error || resp.statusText);
-                status.className = 'text-xs mb-2 min-h-[1em] text-red-400';
-                inFlight = false;
-                createBtn.disabled = false;
-                cancelBtn.disabled = false;
-                return;
-            }
-            modal.remove();
-            // Open the freshly-written sloppak via the existing load
-            // path so the editor state initialises identically to a
-            // normal sloppak load.
-            await loadCDLC(data.filename);
-        } catch (e) {
-            status.textContent = 'Failed: ' + e.message;
-            status.className = 'text-xs mb-2 min-h-[1em] text-red-400';
-            inFlight = false;
-            createBtn.disabled = false;
-            cancelBtn.disabled = false;
-        }
-    };
-    buttons.appendChild(cancelBtn);
-    buttons.appendChild(createBtn);
-    inner.appendChild(buttons);
-
-    modal.appendChild(inner);
-    // Stop key events at the modal boundary so the global onKeyDown
-    // doesn't intercept Space (toggle play) while typing in inputs,
-    // but honor Escape locally so keyboard users can dismiss the
-    // dialog the way they'd expect.
-    // Escape closes the dialog UNLESS a create is in-flight — once the
-    // server-side write starts we don't want Escape to "dismiss" the
-    // UI while the request is still going to land a new sloppak (and
-    // open it). Cancel button is already disabled in the same state.
-    _installModalKeyboard(modal, inner, () => {
-        if (inFlight) return;
-        modal.remove();
+function _editorRefreshArrButtons() {
+    const wrap = document.getElementById('editor-create-arr-buttons');
+    if (!wrap) return;
+    wrap.querySelectorAll('button').forEach(b => {
+        const on = b.dataset.arr === createState.arrChoice;
+        b.className = 'px-3 py-1 rounded text-sm ' + (on
+            ? 'bg-blue-600 text-white'
+            : 'bg-dark-700 hover:bg-dark-600 text-gray-300');
     });
-    document.body.appendChild(modal);
+}
 
-    titleInput.focus();
+// Toggle the target output format (sloppak vs psarc). PSARC requires a
+// Guitar Pro source (no blank charts), so the blank-chart options only
+// ever show for Sloppak.
+window.editorSetCreateFormat = (fmt) => {
+    if (fmt !== 'psarc') fmt = 'sloppak';
+    createState.format = fmt;
+    document.getElementById('editor-create-fmt-sloppak').className =
+        'px-3 py-1 rounded text-xs ' + (fmt === 'sloppak' ? 'bg-accent' : 'bg-dark-600 hover:bg-dark-500');
+    document.getElementById('editor-create-fmt-psarc').className =
+        'px-3 py-1 rounded text-xs ' + (fmt === 'psarc' ? 'bg-accent' : 'bg-dark-600 hover:bg-dark-500');
+    const gpOpt = document.getElementById('editor-create-gp-opt');
+    const hint = document.getElementById('editor-create-fmt-hint');
+    if (fmt === 'psarc') {
+        if (gpOpt) gpOpt.textContent = '(.gp3/.gp4/.gp5/.gpx/.gp — required)';
+        if (hint) hint.textContent = 'Classic CDLC format. Import a Guitar Pro file, pick tracks, then edit & build.';
+    } else {
+        if (gpOpt) gpOpt.textContent = '(.gp3/.gp4/.gp5/.gpx/.gp — optional)';
+        if (hint) hint.textContent = 'Import a Guitar Pro file to seed the chart, or leave it blank to start an empty sloppak.';
+    }
+    _editorUpdateCreateSections();
+    updateCreateButton();
 };
+
+// Show/hide the blank-chart options + track list based on the current
+// format and whether a GP file has been parsed.
+function _editorUpdateCreateSections() {
+    const hasGP = !!createState.gpPath;
+    const isSloppak = createState.format === 'sloppak';
+    document.getElementById('editor-create-tracks').classList.toggle('hidden', !hasGP);
+    const blank = document.getElementById('editor-create-blank-opts');
+    const showBlank = isSloppak && !hasGP;
+    if (blank) blank.classList.toggle('hidden', !showBlank);
+    if (showBlank) _editorBuildArrButtons();
+}
 
 window.editorSetAudioMode = (mode) => {
     createState.audioMode = mode;
@@ -4116,7 +4009,15 @@ window.editorSetAudioMode = (mode) => {
 };
 
 window.editorGPFileSelected = async (input) => {
-    if (!input.files.length) return;
+    if (!input.files.length) {
+        // File cleared — drop back to the blank/no-GP state so the
+        // blank-sloppak options reappear (and PSARC re-disables).
+        createState.gpPath = null;
+        createState.tracks = null;
+        _editorUpdateCreateSections();
+        updateCreateButton();
+        return;
+    }
     const file = input.files[0];
     const status = document.getElementById('editor-create-status');
     status.textContent = 'Uploading Guitar Pro file...';
@@ -4148,7 +4049,7 @@ window.editorGPFileSelected = async (input) => {
                 <span class="text-gray-600">${Number(t.strings) || 0}str, ${Number(t.notes) || 0} notes${badge}</span>
             </label>`;
         }).join('');
-        document.getElementById('editor-create-tracks').classList.remove('hidden');
+        _editorUpdateCreateSections();
 
         // Auto-fill title from filename
         const stem = file.name.replace(/\.(gp[345x]?|gpx)$/i, '');
@@ -4254,7 +4155,17 @@ function updateCreateButton() {
     const hasAudio = createState.audioMode === 'youtube'
         ? !!document.getElementById('editor-create-yt-url').value.trim()
         : !!(document.getElementById('editor-create-audio').files || []).length;
-    document.getElementById('editor-create-go').disabled = !hasGP;
+    const go = document.getElementById('editor-create-go');
+    // PSARC needs a Guitar Pro source. Sloppak can come from a GP file OR
+    // a blank chart (which still needs audio). Title/artist are validated
+    // on submit so the button can light up as soon as the source exists.
+    const enabled = createState.format === 'psarc' ? hasGP : (hasGP || hasAudio);
+    go.disabled = !enabled;
+    // A blank sloppak writes the file immediately; a GP import lands in
+    // the editor first, so the verb differs.
+    go.textContent = (createState.format === 'sloppak' && !hasGP)
+        ? 'Create Sloppak'
+        : 'Import & Open in Editor';
 }
 
 // Wire up input change events for enabling the create button. Changing the
@@ -4347,12 +4258,84 @@ window.editorRefineSync = async () => {
     }
 };
 
+// Blank-sloppak path: no Guitar Pro source — POST audio + metadata to
+// /create_sloppak, which writes the .sloppak immediately, then open it.
+async function _editorCreateBlankSloppak(status, btn) {
+    const title = (document.getElementById('editor-create-title').value || '').trim();
+    const artist = (document.getElementById('editor-create-artist').value || '').trim();
+    if (!createState.audioUrl) {
+        status.textContent = 'Pick an audio file (or YouTube URL) for the sloppak.';
+        btn.disabled = false; return;
+    }
+    if (!title) { status.textContent = 'Title is required.'; btn.disabled = false; return; }
+    if (!artist) { status.textContent = 'Artist is required.'; btn.disabled = false; return; }
+
+    // Upload album art if one was chosen (same /upload-art route the GP
+    // path uses; create_sloppak embeds it as the sloppak cover).
+    const artInput = document.getElementById('editor-create-art');
+    if (artInput && artInput.files && artInput.files.length && !createState.artPath) {
+        const form = new FormData();
+        form.append('file', artInput.files[0]);
+        try {
+            const r = await fetch('/api/plugins/editor/upload-art', { method: 'POST', body: form });
+            const d = await r.json();
+            if (d.art_path) createState.artPath = d.art_path;
+        } catch (_) {}
+    }
+
+    const meta = {
+        title, artist,
+        album: (document.getElementById('editor-create-album').value || '').trim(),
+        year: (document.getElementById('editor-create-year').value || '').trim(),
+        initial_arrangement: createState.arrChoice,
+        init_drum_tab: !!document.getElementById('editor-create-drum-tab')?.checked,
+        audio_url: createState.audioUrl,
+        art_path: createState.artPath || '',
+    };
+    const fd = new FormData();
+    fd.append('metadata', JSON.stringify(meta));
+    status.textContent = 'Building sloppak + separating stems (may take a moment)…';
+    try {
+        const resp = await fetch('/api/plugins/editor/create_sloppak', { method: 'POST', body: fd });
+        const data = await resp.json();
+        if (!resp.ok || !data.success) {
+            status.textContent = 'Error: ' + (data.error || resp.statusText);
+            btn.disabled = false; return;
+        }
+        editorHideCreateModal();
+        await loadCDLC(data.filename);
+    } catch (e) {
+        status.textContent = 'Failed: ' + e.message;
+        btn.disabled = false;
+    }
+}
+
 window.editorDoCreate = async () => {
-    if (!createState.gpPath) return;
     const status = document.getElementById('editor-create-status');
     const btn = document.getElementById('editor-create-go');
+    const hasGP = !!createState.gpPath;
+
+    if (createState.format === 'psarc' && !hasGP) {
+        status.textContent = 'PSARC needs a Guitar Pro file — pick one, or switch the format to Sloppak.';
+        return;
+    }
     btn.disabled = true;
 
+    // Blank Sloppak (no Guitar Pro source) — upload the Step-2 audio then
+    // write the .sloppak immediately and open it.
+    if (createState.format === 'sloppak' && !hasGP) {
+        const hasAudioInput = createState.audioMode === 'youtube'
+            ? !!document.getElementById('editor-create-yt-url').value.trim()
+            : !!(document.getElementById('editor-create-audio').files || []).length;
+        if (hasAudioInput && !createState.audioUrl) {
+            const ok = await uploadCreateAudio();
+            if (!ok) { btn.disabled = false; return; }
+        }
+        await _editorCreateBlankSloppak(status, btn);
+        return;
+    }
+
+    // ── Guitar Pro import (PSARC, or Sloppak via the Build step) ──────
     // 'upload' (user clicked "Supply own audio") and 'autosync' are the same
     // manual-audio path — the auto-sync uploader provides createState
     // .autoSyncAudioUrl for both. Normalise so the offset/audio_url/skip logic
@@ -4444,7 +4427,7 @@ window.editorDoCreate = async () => {
         }
     }
 
-    status.textContent = 'Converting Guitar Pro to Rocksmith...';
+    status.textContent = 'Converting Guitar Pro to CDLC...';
 
     // Resolve which audio URL to send to convert-gp and persist it so
     // editorBuild() uses the same value on subsequent builds.
@@ -4498,11 +4481,17 @@ window.editorDoCreate = async () => {
         S.sessionId = data.session_id;
         S.format = 'psarc';
         S.arrangements = data.arrangements || [];
-        // Create-mode (fresh GP import) — gp2rs builds tuning to the
-        // actual string count, so length 6 means a genuine 6-string
-        // bass / standard guitar (not RS-XML padding). Seed
-        // `_extendedStrings` to keep `_stringCountFor` honest.
-        _seedExtendedStringsFromTuning(S.arrangements, /* authoritative */ true);
+        // Create-mode (fresh GP import): NOT tuning-length-authoritative. GP
+        // arrangements are built via the shared RS-XML writer, which pads every
+        // tuning to 6 slots (string0–string5) exactly like PSARC — so a
+        // 4-string bass arrives with tuning length 6, indistinguishable by
+        // length from a real 6-string. Passing `true` here mis-seeded those
+        // basses as 6-string. Let `_stringCountFor` infer the count from the
+        // notes/chords instead (4-string bass → strings 0..3 → 4). Genuine
+        // extended-range charts (>6 strings) still emit string6+ attributes, so
+        // `_seedExtendedStringsFromTuning`'s `tuningLen > 6` branch fires for
+        // them regardless of this flag.
+        _seedExtendedStringsFromTuning(S.arrangements, /* authoritative */ false);
         S.beats = data.beats || [];
         S.sections = data.sections || [];
         S.duration = data.duration || 0;
@@ -4515,6 +4504,22 @@ window.editorDoCreate = async () => {
         S.cursorTime = 0;
         S.history = new EditHistory();
         S.createMode = true;
+        // Which container Build should write. The convert-gp session is
+        // PSARC-shaped (XML-backed), but the user may have asked for a
+        // sloppak — editorBuild() forwards this as `target_format`.
+        S.createTargetFormat = createState.format;
+
+        // A GP import may carry a drum track that convert-gp converted to a
+        // drum_tab — load it into the drum editor. It's freshly imported, so
+        // mark it dirty so a sloppak build/save persists it (drum_tab is a
+        // sloppak-only artefact).
+        S.drumTab = data.drum_tab ?? null;
+        if (S.drumTab && Array.isArray(S.drumTab.hits)) {
+            S.drumTab.hits.sort((a, b) => (a.t || 0) - (b.t || 0));
+        }
+        S.drumTabDirty = !!S.drumTab;
+        S.drumEditMode = false;
+        S.drumSel = new Set();
 
         // Reset offset UI so _effectiveAudioOffset() doesn't carry over a
         // delta from a previous session's sync nudge.
@@ -4537,8 +4542,11 @@ window.editorDoCreate = async () => {
         updateBPMDisplay();
 
         if (data.audio_url) await loadAudio(data.audio_url);
+        await loadStems(null);   // create-mode has a single mix, not stems
         draw();
-        setStatus('Imported — edit notes then click Build CDLC');
+        setStatus(createState.format === 'sloppak'
+            ? 'Imported — edit notes then click Build to write the .sloppak'
+            : 'Imported — edit notes then click Build CDLC');
     } catch (e) {
         status.textContent = 'Import failed: ' + e.message;
         btn.disabled = false;
@@ -4555,7 +4563,13 @@ window.editorBuild = async () => {
         setStatus('Build cancelled');
         return;
     }
-    setStatus('Building CDLC...');
+    // A sloppak build (chosen format, drums present, or extended-range) also
+    // separates the audio into stems server-side, which takes a moment.
+    const _willSloppak = S.createTargetFormat === 'sloppak'
+        || !!(S.drumTab && (S.drumTab.hits || []).length);
+    setStatus(_willSloppak
+        ? 'Building CDLC + separating stems (may take a moment)…'
+        : 'Building CDLC...');
 
     // Reconstruct chords for ALL arrangements before sending. Each
     // arrangement must be flattened first: reconstructChords() rebuilds
@@ -4637,6 +4651,19 @@ window.editorBuild = async () => {
                 sections: S.sections,
                 audio_url: createState.audioUrl || '',
                 art_path: createState.artPath || '',
+                // Honour the format chosen in the create modal. An
+                // extended-range chart still forces sloppak server-side
+                // regardless of this hint. Drums also require a sloppak (a
+                // drum_tab can't live in a PSARC), so force it when present.
+                // Key off PRESENCE of a drum tab, not hit count — an emptied
+                // tab (delete every hit, then Build) is still a real drum tab
+                // the user wants persisted, so don't drop it back to guitar.
+                target_format: (S.drumTab && Array.isArray(S.drumTab.hits))
+                    ? 'sloppak'
+                    : (S.createTargetFormat || ''),
+                // Ship the imported/edited drum_tab so the sloppak build can
+                // persist it (only meaningful for a sloppak target).
+                drum_tab: (S.drumTab && Array.isArray(S.drumTab.hits)) ? S.drumTab : null,
                 metadata: {
                     title: S.title,
                     artist: S.artist,
@@ -4646,7 +4673,23 @@ window.editorBuild = async () => {
         });
         const data = await resp.json();
         if (data.error) { setStatus('Build error: ' + data.error); return; }
-        setStatus('CDLC built: ' + data.path);
+        setStatus('CDLC built: ' + data.path
+            + (data.stems_split ? ' (stems separated)' : ''));
+        // Reopen the freshly-built sloppak so the editor reflects the saved
+        // file — including any separated stems and the stem mixer. Without
+        // this the create session keeps its single in-memory mix, so the
+        // stems wouldn't appear until a manual reopen. (Blank "Create
+        // Sloppak" already reopens via loadCDLC; this makes Build match.)
+        if (data.format === 'sloppak' && data.path) {
+            const _builtName = String(data.path).split('/').pop();
+            if (_builtName) {
+                // Stop the create-mode preview first — loadCDLC() doesn't halt
+                // the current audioSource/stemSources, so without this the old
+                // audio keeps playing under the reopened session.
+                stopPlayback();
+                try { await loadCDLC(_builtName); } catch (_) {}
+            }
+        }
     } catch (e) {
         setStatus('Build failed: ' + e.message);
     } finally {
@@ -4748,6 +4791,13 @@ window.editorApplyReplaceAudio = async () => {
             apply.disabled = false;
             return;
         }
+        // The replacement is a single combined mix, so drop any per-instrument
+        // stems from the prior (stem-split) sloppak — otherwise startPlayback()
+        // keeps playing the stale decoded stems while the waveform/duration
+        // come from the new file. Stop first: loadStems(null) clears the source
+        // list but doesn't halt already-playing stem nodes.
+        stopPlayback();
+        await loadStems(null);
         if (S.cursorTime > S.duration) S.cursorTime = 0;
         document.getElementById('editor-play-btn').disabled = false;
         document.getElementById('editor-sync-btn').classList.remove('hidden');
@@ -7511,10 +7561,15 @@ function _refreshDrumEditButton() {
     // Memoize on the fields that actually affect the button so it
     // does not cause layout/paint work on every requestAnimationFrame.
     // Include format: drum editing can only be persisted in sloppak sessions.
-    const sig = `${!!S.drumTab}|${!!S.sessionId}|${!!S.drumEditMode}|${S.format}`;
+    // GP create-mode is the exception — a GP import that brought a drum_tab
+    // lets the user open the drum editor to view/edit the imported hits even
+    // though the session is PSARC-shaped (persisting needs a sloppak build).
+    const sig = `${!!S.drumTab}|${!!S.sessionId}|${!!S.drumEditMode}|${S.format}|${!!S.createMode}`;
     if (sig === _drumEditBtnState) return;
     _drumEditBtnState = sig;
-    btn.classList.toggle('hidden', !S.drumTab || !S.sessionId || S.format !== 'sloppak');
+    const _createDrums = S.createMode && S.drumTab;
+    btn.classList.toggle(
+        'hidden', !S.drumTab || !S.sessionId || (S.format !== 'sloppak' && !_createDrums));
     if (S.drumEditMode) {
         btn.textContent = '🎸 Back to Notes';
         btn.classList.add('bg-amber-600', 'hover:bg-amber-500');

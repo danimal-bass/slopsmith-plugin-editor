@@ -56,6 +56,43 @@ _NOTE_TECH_FIELDS = (
 )
 
 
+def _split_stems_best_effort(sloppak_path) -> bool:
+    """Separate a freshly-written sloppak's audio into per-instrument stems,
+    in place, using the best available method (the configured Demucs server,
+    else local Demucs). Best-effort: returns False (leaving the full-mix
+    sloppak intact) when no separation backend exists or the split fails, so a
+    create/build never breaks just because stem separation isn't available.
+
+    `split_sloppak_stems` replaces `stems/full.ogg` with drums/bass/vocals/…
+    stems and rewrites the manifest; the editor (`_mix_stems_for_editor`) and
+    the player's stem mixer then use those stems automatically.
+    """
+    from pathlib import Path as _Path
+    try:
+        from lib.sloppak_convert import (
+            split_sloppak_stems, _get_demucs_server_url, demucs_available,
+        )
+    except Exception:
+        return False
+    try:
+        has_backend = bool(_get_demucs_server_url()) or demucs_available()
+    except Exception:
+        has_backend = False
+    if not has_backend:
+        return False
+    try:
+        # htdemucs_6s = 6-source model (guitar + piano as distinct stems),
+        # the variant guitar-focused users want.
+        split_sloppak_stems(_Path(sloppak_path), model="htdemucs_6s")
+        return True
+    except Exception:
+        import logging as _log
+        _log.getLogger("slopsmith.plugin.editor").exception(
+            "stem separation failed for %s — keeping full mix", sloppak_path,
+        )
+        return False
+
+
 def _arrangement_xml_candidates(tmp_dir):
     """Return the source XMLs that represent playable arrangements.
 
@@ -1426,8 +1463,34 @@ def setup(app, context):
                         audio_url = f"{STORAGE_URL}/editor_audio_{audio_id}{ext}"
                         audio_file = str(sp)
 
+            # Expose the individual per-instrument stems (in addition to the
+            # combined audio_url used for the waveform) so the editor's stem
+            # mixer can load and balance them live. Only for genuine
+            # multi-stem sloppaks — a single-`full` sloppak has nothing to mix.
+            _stem_urls = []
+            for _s in loaded.stems:
+                _sid = (_s.get("id") or "").strip()
+                if not _sid or _sid == "full":
+                    continue
+                _sp = _safe_stem_path(_s)
+                if _sp is None or not _sp.exists():
+                    continue
+                _sext = _sp.suffix or ".ogg"
+                _safe_sid = re.sub(r"[^a-zA-Z0-9_-]", "_", _sid)
+                _sdest = STORAGE_DIR / f"editor_stem_{audio_id}_{_safe_sid}{_sext}"
+                try:
+                    shutil.copy2(_sp, _sdest)
+                except OSError:
+                    continue
+                _stem_urls.append({
+                    "id": _sid,
+                    "url": f"{STORAGE_URL}/editor_stem_{audio_id}_{_safe_sid}{_sext}",
+                })
+
             result = _song_to_dict(song, audio_url)
             result["format"] = "sloppak"
+            if len(_stem_urls) >= 2:
+                result["stems"] = _stem_urls
             # `lib/sloppak.load_song()` doesn't restore song.offset (the
             # sloppak format doesn't carry an explicit offset field today),
             # so song.offset is 0 here. If the manifest happens to surface
@@ -2335,7 +2398,7 @@ def setup(app, context):
 
     @app.post("/api/plugins/editor/create_sloppak")
     async def create_sloppak(
-        audio: UploadFile = File(...),
+        audio: UploadFile | None = File(None),
         metadata: str = Form(...),
     ):
         try:
@@ -2344,6 +2407,35 @@ def setup(app, context):
             return JSONResponse({"error": "invalid metadata JSON"}, 400)
         if not isinstance(meta_in, dict):
             return JSONResponse({"error": "metadata must be a JSON object"}, 400)
+
+        # Audio can arrive two ways: a direct multipart upload, OR a
+        # pre-uploaded `audio_url` (the unified create modal pre-uploads
+        # file/YouTube audio to a storage URL before calling us — that's
+        # how YouTube source works for a blank sloppak). Exactly one is
+        # required.
+        audio_url = meta_in.get("audio_url")
+        if audio_url is not None and not isinstance(audio_url, str):
+            return JSONResponse({"error": "audio_url must be a string"}, 400)
+        audio_url = (audio_url or "").strip()
+        if audio is None and not audio_url:
+            return JSONResponse({"error": "audio file or audio_url required"}, 400)
+
+        # Optional album art, passed as a storage path returned by
+        # /upload-art. Validate containment under STORAGE_DIR before
+        # handing it to _write_sloppak_pak (which copies it into the
+        # sloppak) so a crafted path can't exfiltrate arbitrary files.
+        art_path_in = meta_in.get("art_path")
+        if art_path_in is not None and not isinstance(art_path_in, str):
+            return JSONResponse({"error": "art_path must be a string"}, 400)
+        art_path = ""
+        if art_path_in:
+            try:
+                resolved_art = Path(art_path_in).resolve()
+                resolved_art.relative_to(STORAGE_DIR.resolve())
+            except (ValueError, OSError):
+                return JSONResponse({"error": "invalid art_path"}, 400)
+            if resolved_art.exists():
+                art_path = str(resolved_art)
 
         # Type-guard before .strip(): a malformed payload like
         # {"title": 123} would otherwise AttributeError → 500. Treat as
@@ -2506,18 +2598,34 @@ def setup(app, context):
                 ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus",
                 ".aac", ".aiff", ".wma",
             }
-            _raw_ext = Path(audio.filename or "audio").suffix.lower()
-            in_ext = _raw_ext if _raw_ext in _KNOWN_AUDIO_EXTS else ".bin"
-            in_path = upload_dir / f"upload{in_ext}"
-            # Stream the upload to disk in chunks instead of slurping the
-            # whole file into memory — a large audio (multi-hundred-MB
-            # FLAC, an hour-long jam) would otherwise risk an OOM here.
-            with in_path.open("wb") as dst:
-                while True:
-                    chunk = await audio.read(64 * 1024)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
+            if audio is not None:
+                _raw_ext = Path(audio.filename or "audio").suffix.lower()
+                in_ext = _raw_ext if _raw_ext in _KNOWN_AUDIO_EXTS else ".bin"
+                in_path = upload_dir / f"upload{in_ext}"
+                # Stream the upload to disk in chunks instead of slurping
+                # the whole file into memory — a large audio (multi-
+                # hundred-MB FLAC, an hour-long jam) would otherwise risk
+                # an OOM here.
+                with in_path.open("wb") as dst:
+                    while True:
+                        chunk = await audio.read(64 * 1024)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+            else:
+                # Pre-uploaded audio: resolve the storage URL to a local
+                # file (validates containment) and copy it into the temp
+                # dir so the re-encode path below is identical to the
+                # direct-upload case.
+                resolved_audio = _resolve_storage_url(audio_url)
+                if not resolved_audio or not Path(resolved_audio).exists():
+                    return JSONResponse(
+                        {"error": "audio_url did not resolve to a file"}, 400,
+                    )
+                _raw_ext = Path(resolved_audio).suffix.lower()
+                in_ext = _raw_ext if _raw_ext in _KNOWN_AUDIO_EXTS else ".bin"
+                in_path = upload_dir / f"upload{in_ext}"
+                shutil.copy2(resolved_audio, in_path)
 
             ogg_path = upload_dir / "audio.ogg"
             if in_ext == ".ogg":
@@ -2662,7 +2770,7 @@ def setup(app, context):
             def _do_write():
                 return _write_sloppak_pak(
                     audio_file=str(ogg_path),
-                    art_path="",
+                    art_path=art_path,
                     arrangements_data=arrangements_data,
                     beats=beats,
                     sections=sections,
@@ -2709,9 +2817,18 @@ def setup(app, context):
                     500,
                 )
 
+            # Split the new sloppak's audio into per-instrument stems (best
+            # available method). Runs in a worker thread so the event loop
+            # isn't blocked; best-effort, so an unavailable/failed separator
+            # just leaves the full-mix sloppak. Editor + player pick up the
+            # stems automatically on open.
+            stems_split = await asyncio.get_event_loop().run_in_executor(
+                None, _split_stems_best_effort, output_path,
+            )
+
             # Don't leak the absolute disk path back to the client; the
             # frontend only needs `filename` to call loadCDLC.
-            return {"success": True, "filename": new_filename}
+            return {"success": True, "filename": new_filename, "stems_split": stems_split}
         finally:
             shutil.rmtree(upload_dir, ignore_errors=True)
 
@@ -3335,7 +3452,16 @@ def setup(app, context):
                             try:
                                 _sync = extract_sync(gp_path)
                                 if _sync is not None:
-                                    _cand = float(_sync.audio_offset)
+                                    # A negative FramePadding means the audio
+                                    # has a lead-in before bar 1, so bar 1 sits
+                                    # LATER in the recording — the chart notes
+                                    # must shift forward by that amount. The raw
+                                    # `audio_offset` carries the GP sign
+                                    # (negative), which applied as-is shifted
+                                    # notes the wrong way (a whole-song shift the
+                                    # user had to undo with a ~+0.26s offset).
+                                    # Negate so the lead-in pushes notes forward.
+                                    _cand = -float(_sync.audio_offset)
                                     # Guard against a corrupt GP yielding NaN/Inf
                                     # propagating into convert_file(); keep the
                                     # default offset if not finite.
@@ -3460,6 +3586,66 @@ def setup(app, context):
         }
         result["session_id"] = session_id
         result["create_mode"] = True
+
+        # Drum tracks: the converter emits them as RS-note "Drums"
+        # arrangements (the drum branch packs the GM percussion MIDI as
+        # string = midi // 24, fret = midi % 24). The editor's drum editor
+        # reads a `drum_tab`, not an arrangement, so pull any drum
+        # arrangement out, rebuild it as a drum_tab, and drop the same
+        # entries from BOTH result["arrangements"] and the session's
+        # xml_files so the two stay index-aligned for a later /build.
+        def _drum_arrs_to_drum_tab(drum_arrs):
+            from lib import drums as _drums
+            hits, kit_seen = [], {}
+            for arr in drum_arrs:
+                for n in arr.get("notes", []):
+                    try:
+                        midi = int(n["string"]) * 24 + int(n["fret"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    piece = _drums.midi_to_piece(midi)
+                    if piece is None:
+                        continue
+                    hits.append({"t": round(float(n.get("time", 0) or 0), 3), "p": piece})
+                    if piece not in kit_seen:
+                        kit_seen[piece] = piece.replace("_", " ").title()
+                # Simultaneous hits land in chords — fold those in too.
+                for ch in arr.get("chords", []):
+                    for cn in ch.get("notes", []):
+                        try:
+                            midi = int(cn["string"]) * 24 + int(cn["fret"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        piece = _drums.midi_to_piece(midi)
+                        if piece is None:
+                            continue
+                        hits.append({"t": round(float(cn.get("time", 0) or 0), 3), "p": piece})
+                        if piece not in kit_seen:
+                            kit_seen[piece] = piece.replace("_", " ").title()
+            hits.sort(key=lambda h: h["t"])
+            return {
+                "version": getattr(_drums, "SCHEMA_VERSION", 1),
+                "name": "Drums",
+                "kit": [{"id": pid, "name": name} for pid, name in kit_seen.items()],
+                "hits": hits,
+            }
+
+        _arrs = result.get("arrangements", [])
+        _drum_idx = {
+            i for i, a in enumerate(_arrs)
+            if (a.get("name") or "").lower().startswith("drum")
+        }
+        if _drum_idx:
+            _tab = _drum_arrs_to_drum_tab([_arrs[i] for i in sorted(_drum_idx)])
+            if _tab["hits"]:
+                result["drum_tab"] = _tab
+            result["arrangements"] = [
+                a for i, a in enumerate(_arrs) if i not in _drum_idx
+            ]
+            _xf = sessions[session_id]["xml_files"]
+            sessions[session_id]["xml_files"] = [
+                xf for i, xf in enumerate(_xf) if i not in _drum_idx
+            ]
         return result
 
     # ── Import piano/keyboard tracks from a GP file ────────────────────
@@ -4068,8 +4254,32 @@ def setup(app, context):
         meta.update(data.get("metadata") or {})
         audio_url = data.get("audio_url", "")
         art_path = data.get("art_path", "")
-
-        needs_sloppak = any(_is_extended_range(a) for a in arrangements_data)
+        # The create modal lets the user pick the output container up
+        # front. An extended-range chart still forces sloppak (PSARC's SNG
+        # can't hold >6/4 strings), so OR the explicit request with the
+        # auto-detect rather than letting target_format override it down.
+        target_format = data.get("target_format", "")
+        # Drum tab (from a GP drum-track import or the +Drums modal). It's a
+        # sloppak-only artefact, so a build carrying one must produce a sloppak.
+        drum_tab = data.get("drum_tab")
+        if drum_tab is not None:
+            # Validate the shape at the request boundary so a malformed tab
+            # fails fast with 400 instead of bubbling out of _write_sloppak_pak
+            # as a 500. Minimum contract: a dict with a list `hits`.
+            if (not isinstance(drum_tab, dict)
+                    or not isinstance(drum_tab.get("hits", []), list)):
+                return JSONResponse(
+                    {"error": "drum_tab must be a JSON object with a 'hits' array"},
+                    400,
+                )
+        # Key the sloppak decision off PRESENCE, not truthiness — an emptied
+        # drum tab (`{"hits": []}`) is still a drum tab the user wants persisted,
+        # and a drum_tab can't live in a PSARC.
+        needs_sloppak = (
+            target_format == "sloppak"
+            or drum_tab is not None
+            or any(_is_extended_range(a) for a in arrangements_data)
+        )
 
         def _build():
             # Write each arrangement's data to its corresponding XML
@@ -4176,6 +4386,7 @@ def setup(app, context):
                 sections=sections,
                 meta=meta,
                 output_path=output,
+                drum_tab=drum_tab if isinstance(drum_tab, dict) else None,
             )
 
         try:
@@ -4193,10 +4404,20 @@ def setup(app, context):
             traceback.print_exc()
             return JSONResponse({"error": str(e)}, 500)
 
+        # When the build produced a sloppak, split its audio into stems (best
+        # available method) so the editor + player use per-instrument stems.
+        # Best-effort; PSARC builds are left untouched (no stem container).
+        stems_split = False
+        if needs_sloppak:
+            stems_split = await asyncio.get_event_loop().run_in_executor(
+                None, _split_stems_best_effort, output_path,
+            )
+
         return {
             "success": True,
             "path": output_path,
             "format": "sloppak" if needs_sloppak else "psarc",
+            "stems_split": stems_split,
         }
 
     # ── Helpers ──────────────────────────────────────────────────────────
@@ -4249,10 +4470,42 @@ def setup(app, context):
 
             # Single combined-audio stem — the editor only carries one
             # audio source per session (PSARC load decodes the WEM to a
-            # single ogg; create-mode imports one audio file).
-            audio_ext = Path(audio_file).suffix.lower() or ".ogg"
-            stem_filename = f"audio{audio_ext}"
-            shutil.copy2(audio_file, stems_dir / stem_filename)
+            # single ogg; create-mode imports one audio file). Name it
+            # `full.ogg` to match the ecosystem convention (PSARC→sloppak
+            # conversion + `split_sloppak_stems` both key on `stems/full.ogg`);
+            # naming it `audio.ogg` here meant the stem separator couldn't
+            # find the source mix. Transcode to OGG when the source isn't
+            # already OGG so on-create stem separation works regardless of the
+            # uploaded audio format.
+            audio_ext = Path(audio_file).suffix.lower()
+            if audio_ext == ".ogg":
+                stem_filename = "full.ogg"
+                shutil.copy2(audio_file, stems_dir / stem_filename)
+            else:
+                # Try to transcode to the conventional `full.ogg` so on-create
+                # stem separation can find the source mix.
+                try:
+                    from lib.audio import _ffmpeg_cmd, _ffmpeg_wav_to_ogg
+                    _ff = _ffmpeg_cmd()
+                except Exception:
+                    _ff = None
+                _ogg_dest = stems_dir / "full.ogg"
+                _ok = False
+                if _ff:
+                    _r = _ffmpeg_wav_to_ogg(_ff, Path(audio_file), _ogg_dest)
+                    _ok = (_r.returncode == 0 and _ogg_dest.exists()
+                           and _ogg_dest.stat().st_size >= 100)
+                if _ok:
+                    stem_filename = "full.ogg"
+                else:
+                    # ffmpeg unavailable or transcode failed — keep the source
+                    # under its REAL extension (and point the manifest at it)
+                    # rather than writing mislabeled bytes to a `.ogg` name,
+                    # which would break decode/playback. Stem-split (which keys
+                    # on full.ogg) is best-effort and simply won't run here.
+                    _ogg_dest.unlink(missing_ok=True)
+                    stem_filename = f"full{audio_ext}"
+                    shutil.copy2(audio_file, stems_dir / stem_filename)
 
             used_ids: set[str] = set()
             manifest_arrangements = []

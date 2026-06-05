@@ -20,7 +20,7 @@
     <div class="flex items-center gap-2 px-4 py-1.5 bg-dark-800 border-b border-gray-800 shrink-0 flex-wrap">
         <!-- File operations -->
         <button id="editor-load-btn" onclick="editorShowLoadModal()" class="px-3 py-1 bg-dark-600 hover:bg-dark-500 rounded text-xs font-medium">Load</button>
-        <button id="editor-create-btn" onclick="editorShowNewFormatPicker()" class="px-3 py-1 bg-green-800 hover:bg-green-700 rounded text-xs font-medium" title="Start a new Sloppak or PSARC CDLC">New…</button>
+        <button id="editor-create-btn" onclick="editorShowCreateModal()" class="px-3 py-1 bg-green-800 hover:bg-green-700 rounded text-xs font-medium" title="Start a new Sloppak or PSARC CDLC">New…</button>
         <button id="editor-save-btn" onclick="editorSave()" class="px-3 py-1 bg-accent hover:bg-accent-light rounded text-xs font-medium" disabled>Save</button>
         <button id="editor-replace-audio-btn" onclick="editorShowReplaceAudioModal()" class="px-3 py-1 bg-dark-600 hover:bg-dark-500 rounded text-xs font-medium hidden" title="Replace the audio track">Replace Audio</button>
         <button id="editor-build-btn" onclick="editorBuild()" class="px-3 py-1 bg-purple-800 hover:bg-purple-700 rounded text-xs font-medium hidden">Build CDLC</button>
@@ -29,6 +29,7 @@
         <button id="editor-strings-btn" onclick="editorShowStringsModal()" class="px-3 py-1 bg-amber-800 hover:bg-amber-700 rounded text-xs font-medium hidden" title="Add or remove strings on the active arrangement (extended-range guitar / bass)">⋮ Strings</button>
         <button id="editor-record-midi-btn" onclick="editorShowRecordMidiModal()" class="px-3 py-1 bg-rose-900 hover:bg-rose-800 rounded text-xs font-medium hidden disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-rose-900" title="Record a Keys arrangement live from a MIDI keyboard (Chrome/Edge)">● Record</button>
         <button id="editor-tones-btn" onclick="editorShowTonesModal()" class="px-3 py-1 bg-cyan-900 hover:bg-cyan-800 rounded text-xs font-medium hidden" title="Tone slot names and base tone for this arrangement">♪ Tones…</button>
+        <button id="editor-stems-mixer-btn" onclick="editorToggleStemMixer()" class="px-3 py-1 bg-teal-800 hover:bg-teal-700 rounded text-xs font-medium hidden" title="Per-instrument stem mixer (volume / mute / solo)">🎚 Stems</button>
 
         <div class="h-4 w-px bg-gray-700"></div>
 
@@ -94,6 +95,14 @@
     <div class="flex-1 flex overflow-hidden">
         <div id="editor-canvas-wrap" class="flex-1 relative overflow-hidden bg-dark-900">
             <canvas id="editor-canvas" class="absolute inset-0"></canvas>
+            <!-- Stem mixer panel — floating, populated by _renderStemMixer() -->
+            <div id="editor-stem-mixer" class="hidden absolute top-3 right-3 z-20 w-60 bg-dark-800/95 border border-gray-700 rounded-lg shadow-xl backdrop-blur">
+                <div class="flex items-center justify-between px-3 py-2 border-b border-gray-700">
+                    <span class="text-xs font-semibold">🎚 Stem Mixer</span>
+                    <button onclick="editorToggleStemMixer()" class="text-gray-500 hover:text-white text-sm leading-none">&times;</button>
+                </div>
+                <div id="editor-stem-mixer-rows" class="p-2 space-y-1.5 max-h-[60vh] overflow-y-auto"></div>
+            </div>
         </div>
         <!-- Inspector panel — populated by `_renderInspector` whenever the
              selection changes. Hidden when no notes are selected; the wrapper
@@ -139,9 +148,21 @@
             <button onclick="editorHideCreateModal()" class="text-gray-500 hover:text-white">&times;</button>
         </div>
         <div class="p-4 space-y-4">
+            <!-- Target format -->
+            <div>
+                <label class="text-xs font-medium text-gray-400 mb-1 block">Format</label>
+                <div class="flex gap-2">
+                    <button type="button" onclick="editorSetCreateFormat('sloppak')" id="editor-create-fmt-sloppak"
+                        class="px-3 py-1 bg-accent rounded text-xs" title="slopsmith's native format — audio + chart with drum tab and stems available from the start">🎵 Sloppak</button>
+                    <button type="button" onclick="editorSetCreateFormat('psarc')" id="editor-create-fmt-psarc"
+                        class="px-3 py-1 bg-dark-600 hover:bg-dark-500 rounded text-xs" title="Classic CDLC format — needs a Guitar Pro source">🎸 PSARC</button>
+                </div>
+                <p id="editor-create-fmt-hint" class="text-[11px] text-gray-500 mt-1"></p>
+            </div>
+
             <!-- Step 1: Guitar Pro file -->
             <div>
-                <label class="text-xs font-medium text-gray-400 mb-1 block">Guitar Pro File (.gp3/.gp4/.gp5/.gpx/.gp)</label>
+                <label class="text-xs font-medium text-gray-400 mb-1 block">Guitar Pro File <span id="editor-create-gp-opt" class="text-gray-600">(.gp3/.gp4/.gp5/.gpx/.gp — optional)</span></label>
                 <input type="file" id="editor-create-gp" accept=".gp3,.gp4,.gp5,.gpx,.gp"
                     onchange="editorGPFileSelected(this)"
                     class="w-full text-xs text-gray-400 file:mr-3 file:py-1 file:px-3 file:rounded file:border-0 file:text-xs file:bg-dark-600 file:text-gray-300 hover:file:bg-dark-500">
@@ -152,6 +173,19 @@
                 <label class="text-xs font-medium text-gray-400 mb-1 block">Select Tracks</label>
                 <div id="editor-create-track-list" class="space-y-1 max-h-32 overflow-y-auto bg-dark-800 rounded p-2">
                 </div>
+            </div>
+
+            <!-- Blank-chart options (Sloppak with no Guitar Pro file) -->
+            <div id="editor-create-blank-opts" class="hidden space-y-2">
+                <div>
+                    <label class="text-xs font-medium text-gray-400 mb-1 block">Initial Arrangement</label>
+                    <div id="editor-create-arr-buttons" class="flex gap-1"></div>
+                    <p class="text-[11px] text-gray-600 mt-1">Default tuning is E standard (Bass: 4 strings). Adjust later from the editor toolbar.</p>
+                </div>
+                <label class="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" id="editor-create-drum-tab" checked class="cursor-pointer">
+                    <span class="text-sm">Also start an empty drum tab</span>
+                </label>
             </div>
 
             <!-- GP8 embedded audio banner (shown only when GP8 file has embedded audio) -->
@@ -204,7 +238,7 @@
                 </div>
                 <!-- File upload -->
                 <div id="editor-audio-file-input">
-                    <input type="file" id="editor-create-audio" accept=".mp3,.wav,.ogg,.m4a,.flac"
+                    <input type="file" id="editor-create-audio" accept=".mp3,.wav,.ogg,.m4a,.flac,.opus"
                         class="w-full text-xs text-gray-400 file:mr-3 file:py-1 file:px-3 file:rounded file:border-0 file:text-xs file:bg-dark-600 file:text-gray-300 hover:file:bg-dark-500">
                 </div>
                 <!-- YouTube URL -->
@@ -424,7 +458,7 @@
         </div>
         <div class="p-4 space-y-3 text-xs text-gray-300">
             <p>
-                This arrangement has more strings than Rocksmith's
+                This arrangement has more strings than the
                 PSARC format supports
                 (&gt;6 guitar or &gt;4 bass). Save as
                 <strong>Sloppak</strong> to preserve the extended range.
@@ -433,8 +467,8 @@
             </p>
             <p class="text-gray-500">
                 Saving as PSARC instead drops the extra strings and any
-                notes on them, so the result still works in stock
-                Rocksmith.
+                notes on them, so the result still works in the
+                base game.
             </p>
             <div class="flex flex-col gap-2 pt-2">
                 <button id="editor-save-as-sloppak-btn"
